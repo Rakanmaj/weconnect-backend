@@ -130,7 +130,7 @@ export function createProfileRouter(pool) {
   return router;
 }
 
-function detectType(buffer) {
+export function detectType(buffer) {
   if (buffer.subarray(0, 5).toString() === '%PDF-' && buffer.includes(Buffer.from('%%EOF'))) return 'application/pdf';
   if (buffer.subarray(0, 8).equals(Buffer.from([137,80,78,71,13,10,26,10])) && buffer.includes(Buffer.from('IEND'))) return 'image/png';
   if (buffer[0] === 255 && buffer[1] === 216 && buffer[2] === 255 && buffer[buffer.length - 2] === 255 && buffer[buffer.length - 1] === 217) return 'image/jpeg';

@@ -1,0 +1,175 @@
+import { after, before, test } from 'node:test';
+import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
+import request from 'supertest';
+import { createApp } from '../src/app.js';
+import { hashPassword } from '../src/passwords.js';
+import { testDatabase } from './helpers/database.js';
+
+const origin = 'http://localhost:3000';
+const password = 'ProjectDeliveryTest2026!';
+let fixture, app, owner, otherCompany, evaluator, developer, second, declined, expired, admin;
+let projectId, matchId, secondMatchId, declinedMatchId, expiredMatchId, milestoneId, firstVersion, secondVersion, fileId;
+const send = (agent, method, path, body = {}) => agent[method]('/api' + path).set('Origin', origin).send(body);
+const project = () => '/company/projects/' + projectId;
+const workspace = () => '/engagements/' + matchId;
+const phase = () => workspace() + '/phases/' + milestoneId;
+const review = () => project() + '/assignments/' + matchId;
+const form = {
+  draft:true, title:'Support dashboard', projectType:'paid', careerPath:'Full-Stack Developer',
+  skills:'React, Node.js', description:'Build a working dashboard.', functional:'Track open tickets',
+  technical:'Use an authenticated API', deliverables:'Dashboard with documentation', technologies:'React',
+  budget:500, durationWeeks:3, deadline:'2099-12-01', weeklyHours:20,
+};
+
+before(async () => {
+  fixture = await testDatabase();
+  const schema = name => readFile(new URL('../database/' + name, import.meta.url), 'utf8');
+  for (const name of ['003_developer_growth.sql','008_company_marketplace.sql','010_project_delivery_and_performance.sql']) {
+    await fixture.db.exec(await schema(name));
+  }
+  await fixture.db.exec(await schema('010_project_delivery_and_performance.sql'));
+  app = createApp({ pool:fixture.pool, config:{ webOrigins:[origin], authLimit:1000, sessionDays:7, secureCookies:false },
+    sendMail:async()=>{}, logger:{ error(...args) { console.error(...args); } } });
+  const hash = await hashPassword(password);
+  async function makeUser(name, role, workspaceOwner, hours = 25) {
+    const email = name + '@delivery.example.test';
+    const { rows:[{ id }] } = await fixture.pool.query('INSERT INTO users(role,email,password_hash,first_name,email_verified_at) VALUES($1,$2,$3,$4,NOW()) RETURNING id', [role,email,hash,name]);
+    if (role === 'developer') {
+      await fixture.pool.query("INSERT INTO developer_profiles(user_id,career_path,skills,weekly_hours) VALUES($1,'Full-Stack Developer',ARRAY['React','Node.js'],$2)", [id,hours]);
+      await fixture.pool.query("INSERT INTO account_verifications(user_id,status) VALUES($1,'verified')", [id]);
+    } else if (workspaceOwner) {
+      await fixture.pool.query(`INSERT INTO company_team_members(company_id,member_user_id,name,email,team_role,status,joined_at)
+        VALUES($1,$2,$3,$4,'Evaluator','active',NOW())`, [workspaceOwner,id,name,email]);
+    } else if (role === 'company') {
+      await fixture.pool.query(`INSERT INTO company_profiles(user_id,company_name,website,industry,company_size,location,contact_name,contact_title)
+        VALUES($1,$2,'https://example.test','Technology','1-10','Amman','Owner','Owner')`, [id,name]);
+    }
+    const agent = request.agent(app);
+    await send(agent,'post','/auth/login',{ email,password,role }).expect(200);
+    return { id, agent };
+  }
+  owner = await makeUser('owner','company');
+  otherCompany = await makeUser('othercompany','company');
+  evaluator = await makeUser('reviewer','company',owner.id);
+  developer = await makeUser('developer','developer');
+  second = await makeUser('second','developer');
+  declined = await makeUser('declined','developer');
+  expired = await makeUser('expired','developer',undefined,5);
+  admin = await makeUser('admin','admin');
+});
+
+after(async () => { await fixture?.pool.end(); });
+
+test('projects save and reload drafts, enforce workspace permissions, and require verification for publication', async () => {
+  const disposable = (await send(owner.agent,'post','/company/projects',form).expect(201)).body.project.id;
+  await send(owner.agent,'delete','/company/projects/' + disposable).expect(204);
+  await owner.agent.get('/api/company/projects/' + disposable).expect(404);
+
+  const created = (await send(owner.agent,'post','/company/projects',form).expect(201)).body;
+  projectId = created.project.id;
+  assert.equal(created.project.status,'draft');
+  assert.equal(created.project.deadline,form.deadline);
+  await otherCompany.agent.get('/api' + project()).expect(404);
+  await send(evaluator.agent,'put',project(),{ ...form, revision:0 }).expect(403);
+  await send(owner.agent,'post',project() + '/publish',{ revision:0 }).expect(403);
+
+  const edited = (await send(owner.agent,'put',project(),{ ...form, title:'Updated support dashboard', revision:0 }).expect(200)).body;
+  assert.equal(edited.brief.technical_requirements,form.technical);
+  assert.equal(edited.brief.deliverables,form.deliverables);
+  assert.equal(edited.project.draft_revision,1);
+  milestoneId = edited.milestones[0].id;
+  await send(owner.agent,'put',project(),{ ...form, revision:0 }).expect(409);
+
+  await fixture.pool.query("INSERT INTO account_verifications(user_id,status) VALUES($1,'verified')",[owner.id]);
+  await send(owner.agent,'post',project() + '/match').expect(409);
+  await send(owner.agent,'post',project() + '/publish',{ revision:1 }).expect(200);
+  await send(owner.agent,'post',project() + '/publish',{ revision:1 }).expect(200);
+  await send(owner.agent,'delete',project()).expect(409);
+  assert.equal((await owner.agent.get('/api' + project()).expect(200)).body.project.status,'ready');
+});
+
+test('ranked invites track four candidates, preserve responses, and exclude declined and expired developers from delivery', async () => {
+  const matches = (await send(owner.agent,'post',project() + '/match').expect(200)).body.matches;
+  assert.equal(matches.length,3);
+  assert.ok(matches.every(match => match.reasons.length && match.weekly_hours >= form.weeklyHours));
+  matchId = matches.find(match => match.developer_id === developer.id).id;
+  secondMatchId = matches.find(match => match.developer_id === second.id).id;
+  declinedMatchId = matches.find(match => match.developer_id === declined.id).id;
+
+  // A fourth persisted result is an input fixture for the future matching provider.
+  expiredMatchId = (await fixture.pool.query(`INSERT INTO project_matches(project_id,developer_id,rank,total_score)
+    VALUES($1,$2,4,45) RETURNING id`, [projectId,expired.id])).rows[0].id;
+  const ids = [matchId,secondMatchId,declinedMatchId,expiredMatchId];
+  await send(otherCompany.agent,'post',project() + '/invites',{ assignmentIds:ids }).expect(403);
+  await send(evaluator.agent,'post',project() + '/invites',{ assignmentIds:ids }).expect(403);
+  await send(owner.agent,'post',project() + '/invites',{ assignmentIds:ids }).expect(200);
+  await send(owner.agent,'post',project() + '/match').expect(409);
+  await send(developer.agent,'post',workspace() + '/accept').expect(200);
+  await send(developer.agent,'post',workspace() + '/accept').expect(200);
+  await send(declined.agent,'post','/engagements/' + declinedMatchId + '/decline').expect(200);
+  await fixture.pool.query("UPDATE project_matches SET expires_at=NOW()-INTERVAL '1 day' WHERE id=$1",[expiredMatchId]);
+  await send(expired.agent,'post','/engagements/' + expiredMatchId + '/accept').expect(409);
+  const overview = (await owner.agent.get('/api' + project()).expect(200)).body;
+  assert.equal(overview.matches.find(row => row.id === expiredMatchId).status,'expired');
+  const delivery = (await evaluator.agent.get('/api' + project() + '/delivery').expect(200)).body;
+  assert.deepEqual(delivery.assignments.map(item => item.id),[matchId]);
+});
+
+test('milestone drafts stay private, evidence freezes with its version, and revisions preserve earlier submissions', async () => {
+  const draft = { revision:0, checked:true, summary:'First reproducible demo and setup.', demoUrl:'https://example.test/demo', repositoryUrl:'https://example.test/private-repo' };
+  await second.agent.get('/api' + workspace()).expect(404);
+  await send(declined.agent,'put','/engagements/' + declinedMatchId + '/phases/' + milestoneId,draft).expect(409);
+  await send(developer.agent,'put',phase(),draft).expect(200);
+  await send(developer.agent,'put',phase(),draft).expect(409);
+  const upload = developer.agent.post('/api' + phase() + '/files').set('Origin',origin)
+    .attach('file',Buffer.from('%PDF-1.7\nExample evidence\n%%EOF\n'),{filename:'evidence.pdf',contentType:'application/pdf'});
+  fileId = (await upload.expect(201)).body.file.id;
+  await owner.agent.get('/api' + project() + '/evidence/' + fileId).expect(404);
+
+  firstVersion = (await send(developer.agent,'post',phase(),{ revision:1 }).expect(200)).body.version;
+  assert.equal(firstVersion.version,1);
+  await send(developer.agent,'put',phase(),{ ...draft, revision:2 }).expect(409);
+  await owner.agent.get('/api' + project() + '/evidence/' + fileId).expect(200).expect('Content-Disposition', /attachment/);
+  await second.agent.get('/api' + workspace() + '/files/' + fileId).expect(404);
+  const companyView = (await evaluator.agent.get('/api' + project() + '/delivery').expect(200)).body;
+  assert.equal(companyView.submissions[0].version,1);
+  assert.equal(companyView.files[0].id,fileId);
+  assert.ok(!JSON.stringify(companyView).includes('private-repo'));
+
+  await send(evaluator.agent,'post',review() + '/feedback',{ milestoneId, version:1, feedback:'Please add setup documentation.', accept:false }).expect(200);
+  await send(developer.agent,'put',phase(),{ ...draft, revision:2, summary:'Updated the setup documentation and demo.' }).expect(200);
+  secondVersion = (await send(developer.agent,'post',phase(),{ revision:3 }).expect(200)).body.version;
+  assert.equal(secondVersion.version,2);
+  assert.equal((await fixture.pool.query('SELECT summary FROM project_submission_versions WHERE id=$1',[firstVersion.id])).rows[0].summary,draft.summary);
+  await send(evaluator.agent,'post',review() + '/feedback',{ milestoneId, version:1, feedback:'Stale review.', accept:true }).expect(409);
+});
+
+test('final evaluations bind to the latest evidence and update only the assigned developer performance', async () => {
+  const rubric = (await evaluator.agent.get('/api' + project() + '/rubric').expect(200)).body.rubric;
+  const scores = Object.fromEntries(rubric.criteria.map(criterion => [criterion.key,4]));
+  const body = { rubricVersion:rubric.version, scores, feedback:'Requirements verified and delivered.', outcome:'completed', submissionIds:[secondVersion.id] };
+  await send(evaluator.agent,'post',review() + '/evaluation',{ ...body, submissionIds:[firstVersion.id] }).expect(409);
+  const first = (await send(evaluator.agent,'post',review() + '/evaluation',body).expect(200)).body.evaluation;
+  assert.equal(Number(first.score),80);
+  assert.equal(first.on_time,true);
+  await send(evaluator.agent,'post',review() + '/evaluation',body).expect(200);
+  await send(evaluator.agent,'post',review() + '/evaluation',{ ...body, outcome:'not-completed' }).expect(409);
+  await send(evaluator.agent,'post',review() + '/feedback',{ milestoneId, version:2, feedback:'Cannot revise a final review.' }).expect(409);
+  const scorecard = (await developer.agent.get('/api/developer/performance').expect(200)).body;
+  assert.equal(scorecard.metrics.reviewed,1);
+  assert.equal(scorecard.metrics.reliability,100);
+  assert.equal(scorecard.metrics.requirementsAccuracy,80);
+  assert.equal((await second.agent.get('/api/developer/performance').expect(200)).body.metrics.reviewed,0);
+  assert.equal((await developer.agent.get('/api' + workspace()).expect(200)).body.evaluation.outcome,'completed');
+
+  const award = { action:'award', evaluationId:matchId, reason:'Reviewed confirmed delivery evidence.' };
+  await send(owner.agent,'post','/admin/performance/' + developer.id + '/badge',award).expect(403);
+  await send(admin.agent,'post','/admin/performance/' + second.id + '/badge',award).expect(400);
+  assert.equal((await send(admin.agent,'post','/admin/performance/' + developer.id + '/badge',award).expect(200)).body.badge.action,'award');
+  await send(admin.agent,'post','/admin/performance/' + developer.id + '/badge',award).expect(409);
+  assert.equal((await developer.agent.get('/api/developer/performance').expect(200)).body.badge.action,'award');
+  const revoked = (await send(admin.agent,'post','/admin/performance/' + developer.id + '/badge',{ action:'revoke', reason:'Evidence was withdrawn.' }).expect(200)).body;
+  assert.equal(revoked.badge,null);
+  assert.deepEqual(revoked.badgeHistory.map(item => item.action),['revoke','award']);
+});
