@@ -19,6 +19,7 @@ before(async () => {
   fixture = await testDatabase();
   await fixture.db.exec(await readFile(new URL('../database/003_developer_growth.sql', import.meta.url), 'utf8'));
   await fixture.db.exec(await readFile(new URL('../database/008_company_marketplace.sql', import.meta.url), 'utf8'));
+  await fixture.db.exec(await readFile(new URL('../database/010_project_delivery_and_performance.sql', import.meta.url), 'utf8'));
   app = createApp({ pool: fixture.pool, config, sendMail: async () => {}, logger: { error() {} } });
   const passwordHash = await hashPassword(password);
   async function account(label, role, teamRole, owner) {

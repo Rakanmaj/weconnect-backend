@@ -16,7 +16,8 @@ try {
   await pool.query(await readFile(new URL('../../database/007_milestone_coaching.sql', import.meta.url), 'utf8'));
   await pool.query(await readFile(new URL('../../database/008_company_marketplace.sql', import.meta.url), 'utf8'));
   await pool.query(await readFile(new URL('../../database/009_question_results.sql', import.meta.url), 'utf8'));
-  console.log("Weeks 1–4 schema, starter catalogue, and exam-bank tables are ready. Existing accounts and results were preserved.");
+  await pool.query(await readFile(new URL('../../database/010_project_delivery_and_performance.sql', import.meta.url), 'utf8'));
+  console.log("Learning and company-project schemas are ready.");
 } catch (error) {
   console.error("Schema setup failed:", error.code || error.message);
   console.error("Create PostgreSQL first and set DATABASE_URL in backend/.env, or run backend/database/weconnect_weeks_1_4.sql in pgAdmin.");

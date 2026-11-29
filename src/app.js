@@ -10,6 +10,7 @@ import { rateLimit } from 'express-rate-limit';
 import { requireCompanyPermission } from './company-access.js';
 import { createGrowthRouter, createGrowthAdminRouter, createGrowthFileRouter } from './growth.js';
 import { createCompanyProjectRouter, createEngagementRouter } from './company-projects.js';
+import { createAdminPerformanceRouter, createDeveloperPerformanceRouter } from './project-performance.js';
 
 export function createApp({ pool, config, logger = console, sendMail = createMailer(config) }) {
   const app = express();
@@ -17,7 +18,7 @@ export function createApp({ pool, config, logger = console, sendMail = createMai
   app.use(helmet({ contentSecurityPolicy: { directives: { "upgrade-insecure-requests": config.production ? [] : null } }, strictTransportSecurity: config.production }));
   const accountJson = express.json({ limit: '24kb' });
   const growthJson = express.json({ limit: '256kb' });
-  app.use((req,res,next) => (/^\/api\/(?:growth(?:\/|$)|admin\/growth(?:\/|$))/.test(req.path) ? growthJson : accountJson)(req,res,next));
+  app.use((req,res,next) => (/^\/api\/(?:growth|admin\/growth|company\/projects|engagements)(?:\/|$)/.test(req.path) ? growthJson : accountJson)(req,res,next));
   app.use(cookieParser());
 
   app.use("/api", (req, res, next) => {
@@ -27,7 +28,8 @@ export function createApp({ pool, config, logger = console, sendMail = createMai
       if ((origin && !config.webOrigins.includes(origin)) || req.get("sec-fetch-site") === "cross-site") {
         return res.status(403).json({ error: "This request origin is not allowed." });
       }
-      const fileUpload = req.method === 'POST' && (/^\/files\/(cv|certificate|identity|registration|avatar)$/.test(req.path) || /^\/growth-files\/[a-f0-9-]{36}$/.test(req.path)) && req.is('multipart/form-data');
+      const uploadPath = /^\/(?:files\/(?:cv|certificate|identity|registration|avatar)|growth-files\/[a-f0-9-]{36}|engagements\/[a-f0-9-]{36}\/phases\/[a-f0-9-]{36}\/files)$/i;
+      const fileUpload = req.method === 'POST' && uploadPath.test(req.path) && req.is('multipart/form-data');
       if (!req.is("application/json") && !fileUpload) return res.status(415).json({ error: "Send form data as JSON." });
     }
     next();
@@ -49,6 +51,8 @@ export function createApp({ pool, config, logger = console, sendMail = createMai
   app.use('/api/growth-files', rateLimit({ windowMs: 15 * 60 * 1000, limit: 100, standardHeaders: 'draft-8', legacyHeaders: false }), createGrowthFileRouter(pool));
   app.use('/api/company/projects', createCompanyProjectRouter(pool));
   app.use('/api/engagements', createEngagementRouter(pool));
+  app.use('/api/developer/performance', createDeveloperPerformanceRouter(pool));
+  app.use('/api/admin/performance', createAdminPerformanceRouter(pool));
 
   // A server-side permission boundary for each portal; future APIs use these same middleware.
   for (const role of ["developer", "company", "admin"]) {
