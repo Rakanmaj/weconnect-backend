@@ -23,6 +23,7 @@
     "validate:b6": "node tools/b6-validate.mjs"
   },
   "dependencies": {
+    "@huggingface/transformers": "4.3.2",
     "acorn": "^8.19.0",
     "cookie-parser": "^1.4.7",
     "dotenv": "^18.0.9",

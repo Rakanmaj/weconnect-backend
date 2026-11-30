@@ -180,6 +180,43 @@ test('final evaluations bind to the latest evidence and update only the assigned
   const award = { action:'award', evaluationId:matchId, reason:'Reviewed confirmed delivery evidence.' };
   await send(owner.agent,'post','/admin/performance/' + developer.id + '/badge',award).expect(403);
   await send(admin.agent,'post','/admin/performance/' + second.id + '/badge',award).expect(400);
+  await send(admin.agent,'post','/admin/performance/' + developer.id + '/badge',award).expect(400);
+  const path = ['Full-Stack Developer'];
+  const { rows: [skill] } = await fixture.pool.query(
+    "INSERT INTO growth_skills(slug,name,career_paths,status) VALUES('verified-react','React',$1,'published') RETURNING id", [path],
+  );
+  async function complete(kind, slug, score, skillId = null) {
+    const { rows: [activity] } = await fixture.pool.query(
+      'INSERT INTO growth_activities(slug,kind,skill_id,published_version) VALUES($1,$2,$3,1) RETURNING id', [slug, kind, skillId],
+    );
+    await fixture.pool.query(
+      "INSERT INTO growth_activity_versions(activity_id,version,title,career_paths,status) VALUES($1,1,$2,$3,'published')", [activity.id, slug, path],
+    );
+    const { rows: [attempt] } = await fixture.pool.query(
+      "INSERT INTO growth_attempts(user_id,activity_id,version,status,score) VALUES($1,$2,1,'passed',$3) RETURNING id",
+      [developer.id, activity.id, score],
+    );
+    await fixture.pool.query('INSERT INTO growth_completions(user_id,activity_id,attempt_id) VALUES($1,$2,$3)',
+      [developer.id, activity.id, attempt.id]);
+  }
+  await complete('assessment','verified-placement',80);
+  await complete('challenge','verified-react-challenge',100,skill.id);
+  for (let index = 0; index < 4; index++) await complete('project','verified-project-' + index,90);
+  const secondProject = (await send(owner.agent,'post','/company/projects',{ ...form, title:'Second evaluated project' }).expect(201)).body.project.id;
+  const { rows: [secondEvidence] } = await fixture.pool.query(
+    "INSERT INTO project_matches(project_id,developer_id,rank,total_score,status) VALUES($1,$2,1,85,'accepted') RETURNING id",
+    [secondProject, developer.id],
+  );
+  await fixture.pool.query(
+    "INSERT INTO project_evaluations(match_id,reviewer_id,rubric_version,rubric,scores,feedback,submission_evidence,score,requirements_accuracy,on_time,outcome) VALUES($1,$2,1,'{}','{}','Reviewed work','[]',90,90,true,'completed')",
+    [secondEvidence.id, owner.id],
+  );
+  await send(admin.agent,'post','/admin/performance/' + developer.id + '/badge',award).expect(400);
+  await complete('project','verified-project-fifth',90);
+  const earned = (await developer.agent.get('/api/developer/performance').expect(200)).body;
+  assert.equal(earned.badgeEligibility.eligible,true);
+  assert.equal(earned.metrics.placementLevel,3);
+  assert.ok(earned.metrics.overallScore > earned.metrics.placementScore);
   assert.equal((await send(admin.agent,'post','/admin/performance/' + developer.id + '/badge',award).expect(200)).body.badge.action,'award');
   await send(admin.agent,'post','/admin/performance/' + developer.id + '/badge',award).expect(409);
   assert.equal((await developer.agent.get('/api/developer/performance').expect(200)).body.badge.action,'award');

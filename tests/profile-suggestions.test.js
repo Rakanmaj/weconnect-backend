@@ -4,6 +4,7 @@ import { readFile } from 'node:fs/promises';
 import request from 'supertest';
 import { createApp } from '../src/app.js';
 import { hashPassword } from '../src/passwords.js';
+import { selectBioEvidence } from '../src/profile-suggestions.js';
 import { testDatabase } from './helpers/database.js';
 
 const password = 'Suggestions2026!';
@@ -35,16 +36,28 @@ before(async () => {
     [developerId],
   );
   await fixture.pool.query(`INSERT INTO account_verifications(user_id,status) VALUES($1,'verified')`, [developerId]);
-  const packet = {
-    identity: { careerPath: 'Full-Stack Developer' },
-    claimed: { yearsExperience: 4 },
-    demonstrated: { skills: ['TypeScript', 'PostgreSQL'], assessments: [{ title: 'JS fundamentals' }] },
-  };
-  await fixture.pool.query(
-    `INSERT INTO developer_matching_dossiers(developer_id, revision, packet, packet_digest, built_at)
-     VALUES($1, 1, $2::jsonb, 'digest', NOW())`,
-    [developerId, JSON.stringify(packet)],
-  );
+  for (const name of ['TypeScript', 'PostgreSQL']) {
+    const slug = name.toLowerCase();
+    const paths = ['Full-Stack Developer'];
+    const { rows: [skill] } = await fixture.pool.query(
+      "INSERT INTO growth_skills(slug,name,career_paths,status) VALUES($1,$2,$3,'published') RETURNING id",
+      [slug,name,paths],
+    );
+    const { rows: [activity] } = await fixture.pool.query(
+      "INSERT INTO growth_activities(slug,kind,skill_id,published_version) VALUES($1,'challenge',$2,1) RETURNING id",
+      ['suggestion-' + slug, skill.id],
+    );
+    await fixture.pool.query(
+      "INSERT INTO growth_activity_versions(activity_id,version,title,career_paths,status) VALUES($1,1,$2,$3,'published')",
+      [activity.id,name,paths],
+    );
+    const { rows: [attempt] } = await fixture.pool.query(
+      "INSERT INTO growth_attempts(user_id,activity_id,version,status,score) VALUES($1,$2,1,'passed',90) RETURNING id",
+      [developerId,activity.id],
+    );
+    await fixture.pool.query('INSERT INTO growth_completions(user_id,activity_id,attempt_id) VALUES($1,$2,$3)',
+      [developerId,activity.id,attempt.id]);
+  }
   const login = await request(app).post('/api/auth/login').set('Origin', origin).send({ email: 'suggest@example.com', password, role: 'developer' });
   devCookie = login.headers['set-cookie'][0].split(';')[0];
 });
@@ -78,6 +91,8 @@ test('profile suggestions generate, accept skills update, and reject pending ite
   assert.equal(accepted.status, 200);
   assert.equal(accepted.body.item.status, 'accepted');
 
+  const verification = await fixture.pool.query('SELECT status FROM account_verifications WHERE user_id=$1', [developerId]);
+  assert.equal(verification.rows[0].status, 'draft');
   const profile = await fixture.pool.query('SELECT skills FROM developer_profiles WHERE user_id=$1', [developerId]);
   assert.ok(profile.rows[0].skills.some(s => String(s).toLowerCase().includes('typescript')));
 
@@ -98,4 +113,14 @@ test('profile suggestions generate, accept skills update, and reject pending ite
       .send({ accept: false });
     assert.equal(rejected.body.item.status, 'rejected');
   }
+});
+
+test('AI selects only existing verified skill evidence', async () => {
+  const skills = ['React', 'PostgreSQL'];
+  const selection = await selectBioEvidence(skills, async ({ messages }) => {
+    assert.deepEqual(JSON.parse(messages[1].content), [{ id: 0, skill: 'React' }, { id: 1, skill: 'PostgreSQL' }]);
+    return { skillIds: [1, 0, 1], style: 'firstPerson' };
+  });
+  assert.deepEqual(selection, { ids: [1, 0], style: 'firstPerson', source: 'ai' });
+  await assert.rejects(selectBioEvidence(skills, async () => ({ skillIds: [2], style: 'concise' })));
 });
