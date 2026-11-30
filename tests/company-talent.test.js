@@ -87,3 +87,26 @@ test('company cannot load developers outside their match pool', async () => {
   const response = await request(app).get(`/api/company/talent/${outsider}`).set('Cookie', cookie);
   assert.equal(response.status, 404);
 });
+
+test('matched company sees CV availability without access to private uploaded files', async () => {
+  const bytes = Buffer.from('%PDF-1.4');
+  const { rows: [file] } = await fixture.pool.query(
+    `INSERT INTO profile_files(user_id,kind,original_name,mime_type,byte_size,content)
+     VALUES($1,'cv','private-cv.pdf','application/pdf',$2,$3) RETURNING id`,
+    [developerId, bytes.length, bytes],
+  );
+  const cookie = await login('owner@talent.example');
+  const profile = await request(app).get(`/api/company/talent/${developerId}`).set('Cookie', cookie);
+  assert.equal(profile.status, 200);
+  assert.equal(profile.body.documents.cvAvailable, true);
+  assert.ok(!JSON.stringify(profile.body).includes(file.id));
+  assert.equal((await request(app).get(`/api/company/talent/${developerId}/cv`).set('Cookie', cookie)).status, 404);
+  assert.equal((await request(app).get(`/api/files/${file.id}`).set('Cookie', cookie)).status, 404);
+});
+
+test('a developer whose verification changed no longer has a company talent profile', async () => {
+  const cookie = await login('owner@talent.example');
+  await fixture.pool.query("UPDATE account_verifications SET status='draft' WHERE user_id=$1", [developerId]);
+  const response = await request(app).get(`/api/company/talent/${developerId}`).set('Cookie', cookie);
+  assert.equal(response.status, 404);
+});

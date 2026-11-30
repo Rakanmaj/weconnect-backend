@@ -376,7 +376,7 @@ test("B6 security: CV injection not in company API", async () => {
   recordSecurity({ check: "Company match API omits raw CV / injection strings", pass: true, detail: "No injection marker in response body." });
 });
 
-test("B6 security: dossier may include CV excerpt for model only", async () => {
+test("B6 security: dossier keeps extracted CV text in its private record", async () => {
   const client = await fixture.pool.connect();
   try {
     const built = await ensureDeveloperDossier(client, slugToId.get("cv-injection"), { force: true });

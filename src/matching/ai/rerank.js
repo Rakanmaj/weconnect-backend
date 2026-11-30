@@ -66,9 +66,11 @@ export async function rerankShortlist({
     const raw = await provider.rank({ brief, items, model: cfg.aiModel, timeoutMs: cfg.aiTimeoutMs });
     run.provider = provider.name;
     const validated = validateAiRanking(raw, dossiersById, rubricById);
-    if (!validated.length) throw new Error('Model returned no valid candidates after evidence checks.');
+    if (validated.length < Math.min(3, rows.length)) {
+      throw new Error('Model returned too few distinct candidates after evidence checks.');
+    }
 
-  if (provider.name === 'groq') {
+    if (provider.name === 'groq') {
       run.strategyApplied = strategyRequested;
       run.executionStatus = 'live_ai';
       run.aiSucceeded = true;
