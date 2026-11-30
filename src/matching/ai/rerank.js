@@ -55,7 +55,6 @@ export async function rerankShortlist({
     return {
       developerId: entry.row.id,
       packet: dossier?.packet,
-      packetText: dossier?.packetText || '',
       rubric: rubricById.get(entry.row.id),
       allowedEvidenceKeys: allowedEvidenceKeys(dossier?.packet || {}),
       shortlist: entry.shortlist,
@@ -66,9 +65,10 @@ export async function rerankShortlist({
     const raw = await provider.rank({ brief, items, model: cfg.aiModel, timeoutMs: cfg.aiTimeoutMs });
     run.provider = provider.name;
     const validated = validateAiRanking(raw, dossiersById, rubricById);
-    if (!validated.length) throw new Error('Model returned no valid candidates after evidence checks.');
+    const expected = Math.min(cfg.matchTopN, rows.length);
+    if (validated.length < expected) throw new Error('Model returned too few distinct candidates.');
 
-  if (provider.name === 'groq') {
+    if (provider.name === 'groq') {
       run.strategyApplied = strategyRequested;
       run.executionStatus = 'live_ai';
       run.aiSucceeded = true;
@@ -80,8 +80,7 @@ export async function rerankShortlist({
     }
 
     const ranked = [...validated].sort((a, b) => b.totalScore - a.totalScore || String(a.developerId).localeCompare(String(b.developerId)));
-    const topN = matchingConfig().matchTopN;
-    const top = ranked.slice(0, topN);
+    const top = ranked.slice(0, cfg.matchTopN);
 
     return {
       run,

@@ -54,7 +54,7 @@ function assessmentScore(packet) {
 }
 
 /** Multi-signal shortlist; does not hard-exclude on career path or missing skill tags. */
-export function scoreForShortlist(brief, row, packet) {
+export function scoreForShortlist(brief, row, packet, semanticScore) {
   const wantedList = (brief.skills || []).map(normalizeSkill);
   const claimedList = (packet?.claimed?.skills || row.skills || []).map(normalizeSkill);
   const demonstratedList = (packet?.demonstrated?.skills || row.practice_skills || []).map(normalizeSkill);
@@ -67,7 +67,7 @@ export function scoreForShortlist(brief, row, packet) {
   const milestones = Math.min(1, Number(packet?.demonstrated?.milestonesAccepted ?? 0) / 5);
 
   const placementComponent = assessment ?? placement ?? 0.25;
-  const embeddingSim = packet ? embeddingSimilarityForMatch(brief, packet) : 0;
+  const embeddingSim = semanticScore ?? (packet ? embeddingSimilarityForMatch(brief, packet) : 0);
   const total = (
     skills.score * 0.28 +
     path * 0.12 +
@@ -90,14 +90,15 @@ export function scoreForShortlist(brief, row, packet) {
       deliveryHistory: Math.round(delivery * 100),
       milestones: Math.round(milestones * 100),
       embeddingFit: Math.round(embeddingSim * 100),
+      embeddingMethod: semanticScore == null ? 'skill aliases' : 'MiniLM',
     },
   };
 }
 
-export function shortlistCandidates(brief, rows, dossiersById, limit = 20) {
+export function shortlistCandidates(brief, rows, dossiersById, limit = 20, semanticScores = new Map()) {
   const scored = rows.map(row => {
     const packet = dossiersById.get(row.id)?.packet;
-    return { row, shortlist: scoreForShortlist(brief, row, packet) };
+    return { row, shortlist: scoreForShortlist(brief, row, packet, semanticScores.get(row.id)) };
   });
   scored.sort((a, b) => b.shortlist.total - a.shortlist.total || String(a.row.id).localeCompare(String(b.row.id)));
   const top = scored.slice(0, limit);

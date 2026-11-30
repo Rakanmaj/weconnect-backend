@@ -27,6 +27,15 @@ const reviewSchema = z.object({
 const round = value => Math.round(value * 100) / 100;
 const average = values => values.length ? round(values.reduce((sum, value) => sum + value, 0) / values.length) : null;
 const percentage = values => average(values.map(value => value ? 100 : 0));
+const scored = entries => entries.flatMap(entry => entry.score == null ? [] : [Number(entry.score)]);
+
+export function progressionScore(placement, challenge, internalProject, evaluation, reliability) {
+  if (placement == null) return null;
+  const evidence = [[placement, 40], [challenge, 20], [internalProject, 15], [evaluation, 15], [reliability, 10]]
+    .filter(([score]) => score != null);
+  return round(evidence.reduce((sum, [score, weight]) => sum + score * weight, 0) /
+    evidence.reduce((sum, [, weight]) => sum + weight, 0));
+}
 
 export function registerProjectEvaluations(router, pool, loadProject) {
   router.get('/:id/rubric', requireCompanyPermission('evaluations:manage'), async (req, res) => {
@@ -89,9 +98,9 @@ function evidenceMatches(evidence, ids) {
     evidence.every(item => selected.has(item.version_id || item.submission_id));
 }
 
-async function scorecard(client, developerId) {
+export async function scorecard(client, developerId) {
   if (!validId(developerId)) fail(404, 'Developer not found.');
-  const { rows: [developer] } = await client.query(`SELECT u.id,trim(concat(u.first_name,' ',u.last_name)) AS name,d.career_path,
+  const { rows: [developer] } = await client.query(`SELECT u.id,trim(concat(u.first_name,' ',u.last_name)) AS name,d.career_path,u.account_status,
     coalesce(v.status,'draft') AS verification_status FROM developer_profiles d JOIN users u ON u.id=d.user_id
     LEFT JOIN account_verifications v ON v.user_id=u.id WHERE d.user_id=$1`, [developerId]);
   if (!developer) fail(404, 'Developer not found.');
@@ -107,6 +116,14 @@ async function scorecard(client, developerId) {
     JOIN growth_attempts t ON t.id=c.attempt_id JOIN growth_activities a ON a.id=c.activity_id
     JOIN growth_activity_versions v ON v.activity_id=t.activity_id AND v.version=t.version
     WHERE c.user_id=$1 AND a.kind='project' ORDER BY c.completed_at DESC`, [developerId]);
+  const { rows: skills } = await client.query(`SELECT s.id, s.name, count(c.activity_id)::int AS earned,
+    avg(t.score)::float AS average_score
+    FROM growth_skills s
+    LEFT JOIN growth_activities a ON a.skill_id=s.id AND a.kind='challenge'
+    LEFT JOIN growth_completions c ON c.activity_id=a.id AND c.user_id=$1
+    LEFT JOIN growth_attempts t ON t.id=c.attempt_id
+    WHERE s.status='published' AND $2=ANY(s.career_paths)
+    GROUP BY s.id,s.name ORDER BY s.name`, [developerId, developer.career_path || '']);
   const { rows: badgeHistory } = await client.query(`SELECT action,evaluation_match_id,reason,created_at
     FROM performance_badge_events WHERE developer_id=$1 ORDER BY id DESC`, [developerId]);
   const badge = badgeHistory[0]?.action === 'award' ? badgeHistory[0] : null;
@@ -114,6 +131,28 @@ async function scorecard(client, developerId) {
   const dated = evaluations.filter(entry => entry.on_time !== null);
   const completionRate = percentage(evaluations.map(entry => entry.outcome === 'completed'));
   const onTimeRate = percentage(dated.map(entry => entry.on_time));
+  const reliability = average([completionRate, onTimeRate].filter(value => value !== null));
+  const placementScore = currentScores.length ? Math.max(...currentScores) : null;
+  const evaluationScore = average(scored(evaluations));
+  const internalScore = average(scored(internalProjects));
+  const challengeScore = average(skills.flatMap(skill => skill.average_score == null ? [] : [skill.average_score]));
+  const overallScore = progressionScore(placementScore, challengeScore, internalScore, evaluationScore, reliability);
+  const projectPerformance = average([...scored(internalProjects), ...scored(evaluations)]);
+  const eligibleEvaluations = evaluations.filter(entry => entry.outcome === 'completed').map(entry => entry.match_id);
+  const badgeChecks = {
+    accountVerified: developer.verification_status === 'verified',
+    assessmentPassed: placementScore !== null,
+    internalProjects: internalProjects.length >= 5,
+    reliability: reliability !== null && reliability >= 90,
+    projectPerformance: projectPerformance !== null && projectPerformance >= 80,
+    pathSkills: skills.length > 0 && skills.every(skill => skill.earned > 0),
+    companyEvaluations: evaluations.length >= 2,
+    goodStanding: developer.account_status === 'active',
+  };
+  const badgeEligibility = {
+    eligible: Object.values(badgeChecks).every(Boolean) && eligibleEvaluations.length > 0,
+    checks: badgeChecks,
+  };
   return {
     developer,
     metrics: {
@@ -122,13 +161,17 @@ async function scorecard(client, developerId) {
       completionRate,
       onTimeRate,
       datedReviews: dated.length,
-      reliability: average([completionRate, onTimeRate].filter(value => value !== null)),
+      reliability,
       requirementsAccuracy: average(evaluations.map(entry => Number(entry.requirements_accuracy))),
-      averageScore: average(evaluations.map(entry => Number(entry.score))),
-      placementLevel: currentScores.length ? overallLevel(Math.max(...currentScores)) : null,
+      averageScore: evaluationScore,
+      projectPerformance,
+      placementScore,
+      placementLevel: placementScore === null ? null : overallLevel(placementScore),
+      overallScore,
+      overallLevel: overallScore === null ? null : overallLevel(overallScore),
     },
     levelHistory: placements.map(({ title, score, date, career_paths }) => ({ title, score: Number(score), level: overallLevel(Number(score)), date, careerPaths: career_paths })),
-    evaluations, internalProjects, badge, badgeHistory,
+    evaluations, internalProjects, badge, badgeHistory, badgeEligibility,
   };
 }
 
@@ -150,14 +193,14 @@ export function createAdminPerformanceRouter(pool) {
     ]), req.body);
     if (!validId(req.params.id)) fail(404, 'Developer not found.');
     const updated = await transaction(pool, async client => {
-      const { rowCount } = await client.query('SELECT 1 FROM developer_profiles WHERE user_id=$1 FOR UPDATE', [req.params.id]);
+      const { rowCount } = await client.query('SELECT 1 FROM users WHERE id=$1 AND role=\'developer\' FOR UPDATE', [req.params.id]);
       if (!rowCount) fail(404, 'Developer not found.');
       const current = await scorecard(client, req.params.id);
       if (data.action === 'award') {
         if (current.badge) fail(409, 'This developer already holds the performance badge.');
-        if (current.developer.verification_status !== 'verified' ||
+        if (!current.badgeEligibility.eligible ||
             !current.evaluations.some(entry => entry.match_id === data.evaluationId && entry.outcome === 'completed')) {
-          fail(400, 'Award requires a verified developer and a completed evaluation belonging to that developer.');
+          fail(400, 'The developer must meet the badge requirements and have a completed evaluation selected as evidence.');
         }
       } else if (!current.badge) {
         fail(409, 'This developer has no active performance badge.');

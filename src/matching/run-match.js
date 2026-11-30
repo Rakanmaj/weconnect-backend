@@ -5,6 +5,7 @@ import { shortlistCandidates } from './shortlist.js';
 import { rerankShortlist } from './ai/rerank.js';
 import { resolveMatchingProvider } from './ai/resolve-provider.js';
 import { persistBriefEmbedding, persistDeveloperEmbedding } from './embeddings/store.js';
+import { semanticMatchScores } from './embeddings/semantic.js';
 
 function projectPoolSize(project) {
   const configured = Number(project.matching_pool_size);
@@ -14,7 +15,7 @@ function projectPoolSize(project) {
 }
 
 /**
- * Full matching pipeline (no DB writes). Safe to run outside transactions (includes optional AI calls).
+ * Compute matches outside the project update transaction. Dossier and embedding caches may be written.
  */
 export async function computeProjectMatches(pool, { project, brief, provider, strategy } = {}) {
   const startedAt = new Date();
@@ -61,7 +62,7 @@ export async function computeProjectMatches(pool, { project, brief, provider, st
     for (const row of eligible) {
       const dossier = await ensureDeveloperDossier(dossierClient, row.id);
       if (!dossier?.packet) continue;
-      dossiersById.set(row.id, { packet: dossier.packet, packetText: dossier.packetText || '' });
+      dossiersById.set(row.id, { packet: dossier.packet });
     }
   } finally {
     dossierClient.release();
@@ -82,11 +83,15 @@ export async function computeProjectMatches(pool, { project, brief, provider, st
     /* embedding persistence is best-effort */
   }
 
+  const candidates = eligible.filter(row => dossiersById.has(row.id));
+  const poolForSemantic = shortlistCandidates(brief, candidates, dossiersById, 50).candidates;
+  const semanticScores = await semanticMatchScores(brief, poolForSemantic, dossiersById);
   const shortlist = shortlistCandidates(
     brief,
-    eligible.filter(row => dossiersById.has(row.id)),
+    poolForSemantic.map(({ row }) => row),
     dossiersById,
     projectPoolSize(project),
+    semanticScores,
   );
   runMeta.poolShortlisted = shortlist.candidates.length;
 

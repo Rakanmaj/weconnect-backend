@@ -56,12 +56,14 @@ export function validateAiRanking(raw, dossiersById, rubricById) {
   const prepared = preprocessAiRankingResponse(raw, { allowedDeveloperIds });
   const parsed = aiRankingResponseSchema.parse(prepared);
   const validated = [];
+  const seen = new Set();
 
   for (const row of parsed.candidates) {
     const packet = dossiersById.get(row.developerId)?.packet;
     const rubric = rubricById.get(row.developerId);
     if (!rubric) continue;
-    if (!packet) continue;
+    if (!packet || seen.has(row.developerId)) continue;
+    seen.add(row.developerId);
 
     const allowed = allowedEvidenceKeys(packet);
     const dimensions = clampAiDimensions(rubric.dimensions, row.dimensions);

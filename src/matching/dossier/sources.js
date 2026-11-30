@@ -37,7 +37,7 @@ export async function loadDemonstratedGrowth(client, developerId) {
 
   const { rows: [practice] } = await client.query(`
     SELECT count(*)::int AS completions,
-      coalesce(array_agg(DISTINCT s.name::text) FILTER (WHERE s.id IS NOT NULL), ARRAY[]::text[]) AS practice_skills
+      coalesce(array_agg(DISTINCT s.name::text) FILTER (WHERE s.id IS NOT NULL AND a.kind='challenge'), ARRAY[]::text[]) AS practice_skills
     FROM growth_completions c
     JOIN growth_activities a ON a.id = c.activity_id
     LEFT JOIN growth_skills s ON s.id = a.skill_id
