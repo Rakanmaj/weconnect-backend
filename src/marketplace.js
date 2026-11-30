@@ -19,7 +19,10 @@ export function milestoneLines(text) {
   return lines;
 }
 
-export function rankDevelopers(brief, developers) {
+import { matchingConfig } from './matching/config.js';
+
+export function rankDevelopers(brief, developers, limit) {
+  const topN = limit ?? matchingConfig().matchTopN;
   const wanted = new Set((brief.skills || []).map(skill => skill.toLowerCase()));
   const scored = developers.map(developer => {
     const skills = (developer.skills || []).map(skill => skill.toLowerCase());
@@ -34,5 +37,5 @@ export function rankDevelopers(brief, developers) {
     if (!reasons.length) reasons.push('Verified account with availability for junior project work.');
     return { ...developer, total, breakdown: { path: path * 40, skills: Math.round(overlap * 40), practice: Math.round(practice * 20) }, reasons };
   });
-  return scored.sort((a, b) => b.total - a.total || String(a.id).localeCompare(String(b.id))).slice(0, 3);
+  return scored.sort((a, b) => b.total - a.total || String(a.id).localeCompare(String(b.id))).slice(0, topN);
 }

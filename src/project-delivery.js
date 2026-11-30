@@ -222,16 +222,20 @@ export function createDeliveryRouter(pool) {
   return router;
 }
 
-async function sendProjectFile(client, res, fileId, scope, ownerId) {
+async function sendProjectFile(client, res, fileId, scope, ownerId, { inline = false } = {}) {
   if (!validId(fileId)) fail(404, 'File not found.');
   const { rows: [file] } = await client.query(`SELECT f.original_name,f.mime_type,f.content FROM project_evidence_files f
     JOIN project_matches m ON m.id=f.match_id WHERE f.id=$1 AND ${scope}`, [fileId, ownerId]);
   if (!file) fail(404, 'File not found.');
   res.set('Content-Security-Policy', "default-src 'none'; sandbox");
-  res.attachment(file.original_name).type(file.mime_type).send(Buffer.from(file.content));
+  if (inline) {
+    res.type(file.mime_type).send(Buffer.from(file.content));
+  } else {
+    res.attachment(file.original_name).type(file.mime_type).send(Buffer.from(file.content));
+  }
 }
 
-export async function sendCompanyProjectEvidence(client, res, projectId, fileId) {
+export async function sendCompanyProjectEvidence(client, res, projectId, fileId, options = {}) {
   await sendProjectFile(client, res, fileId,
-    "m.project_id=$2 AND m.status IN ('accepted','selected','hired') AND f.submission_version_id IS NOT NULL", projectId);
+    "m.project_id=$2 AND m.status IN ('accepted','selected','hired') AND f.submission_version_id IS NOT NULL", projectId, options);
 }

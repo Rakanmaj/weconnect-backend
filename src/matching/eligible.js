@@ -26,7 +26,7 @@ export async function loadEligibleDevelopers(client, project) {
       AND ($3::uuid IS NULL OR NOT EXISTS (
         SELECT 1 FROM project_matches pm
         WHERE pm.project_id = $3 AND pm.developer_id = u.id
-          AND pm.status <> 'proposed'
+          AND pm.status NOT IN ('proposed', 'eliminated', 'expired')
       ))
   `, params);
   return rows;

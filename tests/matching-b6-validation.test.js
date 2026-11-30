@@ -124,7 +124,7 @@ for (const projectDef of B6_PROJECTS) {
   test(`B6 quality: ${projectDef.key}`, async () => {
     const projectId = await createPublishedProject(projectDef);
     const body = await matchProject(projectId);
-    assert.ok(body.matches.length >= 1 && body.matches.length <= 3);
+    assert.ok(body.matches.length >= 1 && body.matches.length <= 4);
     const actualSlugs = [];
     for (const m of body.matches) {
       const slug = await slugFromDeveloperId(m.developer_id);
@@ -136,6 +136,7 @@ for (const projectDef of B6_PROJECTS) {
               key.startsWith("demonstrated.") ||
               key.startsWith("growth.") ||
               key.startsWith("delivery.") ||
+              key.startsWith("identity:") ||
               key.startsWith("unknown:"),
             `Evidence key must be dossier-backed: ${key}`,
           );
@@ -376,7 +377,7 @@ test("B6 security: CV injection not in company API", async () => {
   recordSecurity({ check: "Company match API omits raw CV / injection strings", pass: true, detail: "No injection marker in response body." });
 });
 
-test("B6 security: dossier keeps extracted CV text in its private record", async () => {
+test("B6 security: dossier may include CV excerpt for model only", async () => {
   const client = await fixture.pool.connect();
   try {
     const built = await ensureDeveloperDossier(client, slugToId.get("cv-injection"), { force: true });

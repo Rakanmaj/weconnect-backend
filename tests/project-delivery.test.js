@@ -8,7 +8,7 @@ import { testDatabase } from './helpers/database.js';
 
 const origin = 'http://localhost:3000';
 const password = 'ProjectDeliveryTest2026!';
-let fixture, app, owner, otherCompany, evaluator, developer, second, declined, expired, admin;
+let fixture, app, owner, otherCompany, evaluator, developer, second, declined, fourth, expired, admin;
 let projectId, matchId, secondMatchId, declinedMatchId, expiredMatchId, milestoneId, firstVersion, secondVersion, fileId;
 const send = (agent, method, path, body = {}) => agent[method]('/api' + path).set('Origin', origin).send(body);
 const project = () => '/company/projects/' + projectId;
@@ -63,6 +63,7 @@ before(async () => {
   developer = await makeUser('developer','developer');
   second = await makeUser('second','developer');
   declined = await makeUser('declined','developer');
+  fourth = await makeUser('fourth','developer');
   expired = await makeUser('expired','developer',undefined,5);
   admin = await makeUser('admin','admin');
 });
@@ -99,15 +100,19 @@ test('projects save and reload drafts, enforce workspace permissions, and requir
 
 test('ranked invites track four candidates, preserve responses, and exclude declined and expired developers from delivery', async () => {
   const matches = (await send(owner.agent,'post',project() + '/match').expect(200)).body.matches;
-  assert.equal(matches.length,3);
+  assert.equal(matches.length, 4);
   assert.ok(matches.every(match => match.reasons.length && match.weekly_hours >= form.weeklyHours));
   matchId = matches.find(match => match.developer_id === developer.id).id;
   secondMatchId = matches.find(match => match.developer_id === second.id).id;
   declinedMatchId = matches.find(match => match.developer_id === declined.id).id;
 
-  // A fourth persisted result is an input fixture for the future matching provider.
-  expiredMatchId = (await fixture.pool.query(`INSERT INTO project_matches(project_id,developer_id,rank,total_score)
-    VALUES($1,$2,4,45) RETURNING id`, [projectId,expired.id])).rows[0].id;
+  const fourthMatchId = matches.find(match => match.developer_id === fourth.id).id;
+  // Low-hours developer is not auto-matched; reuse the fourth-ranked slot for expiry invite tests.
+  await fixture.pool.query(
+    'UPDATE project_matches SET developer_id=$1, total_score=45 WHERE id=$2',
+    [expired.id, fourthMatchId],
+  );
+  expiredMatchId = fourthMatchId;
   const ids = [matchId,secondMatchId,declinedMatchId,expiredMatchId];
   await send(otherCompany.agent,'post',project() + '/invites',{ assignmentIds:ids }).expect(403);
   await send(evaluator.agent,'post',project() + '/invites',{ assignmentIds:ids }).expect(403);
@@ -139,6 +144,7 @@ test('milestone drafts stay private, evidence freezes with its version, and revi
   assert.equal(firstVersion.version,1);
   await send(developer.agent,'put',phase(),{ ...draft, revision:2 }).expect(409);
   await owner.agent.get('/api' + project() + '/evidence/' + fileId).expect(200).expect('Content-Disposition', /attachment/);
+  await owner.agent.get('/api' + project() + '/evidence/' + fileId + '?view=inline').expect(200).expect('Content-Type', /application\/pdf/);
   await second.agent.get('/api' + workspace() + '/files/' + fileId).expect(404);
   const companyView = (await evaluator.agent.get('/api' + project() + '/delivery').expect(200)).body;
   assert.equal(companyView.submissions[0].version,1);

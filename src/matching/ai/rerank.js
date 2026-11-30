@@ -5,8 +5,8 @@ import { validateAiRanking } from './validate.js';
 import { buildMatchEvidencePayload } from './evidence-payload.js';
 import { resolveMatchingProvider } from './resolve-provider.js';
 
-function algorithmFallbackTop(brief, rows, limit = 3) {
-  return rankDevelopers(brief, rows).slice(0, limit);
+function algorithmFallbackTop(brief, rows, limit) {
+  return rankDevelopers(brief, rows, limit);
 }
 
 /**
@@ -66,11 +66,9 @@ export async function rerankShortlist({
     const raw = await provider.rank({ brief, items, model: cfg.aiModel, timeoutMs: cfg.aiTimeoutMs });
     run.provider = provider.name;
     const validated = validateAiRanking(raw, dossiersById, rubricById);
-    if (validated.length < Math.min(3, rows.length)) {
-      throw new Error('Model returned too few distinct candidates after evidence checks.');
-    }
+    if (!validated.length) throw new Error('Model returned no valid candidates after evidence checks.');
 
-    if (provider.name === 'groq') {
+  if (provider.name === 'groq') {
       run.strategyApplied = strategyRequested;
       run.executionStatus = 'live_ai';
       run.aiSucceeded = true;
@@ -82,7 +80,8 @@ export async function rerankShortlist({
     }
 
     const ranked = [...validated].sort((a, b) => b.totalScore - a.totalScore || String(a.developerId).localeCompare(String(b.developerId)));
-    const top = ranked.slice(0, 3);
+    const topN = matchingConfig().matchTopN;
+    const top = ranked.slice(0, topN);
 
     return {
       run,
@@ -110,7 +109,8 @@ function buildAlgorithmResult(brief, rows, rubricById, shortlistEntries, run) {
   if (run.executionStatus !== 'fallback') run.executionStatus = 'algorithm';
   run.aiSucceeded = false;
   if (run.executionStatus !== 'fallback') run.strategyApplied = 'algorithm';
-  const top = algorithmFallbackTop(brief, rows, Math.min(3, rows.length));
+  const topN = matchingConfig().matchTopN;
+  const top = algorithmFallbackTop(brief, rows, Math.min(topN, rows.length));
   const breakdownById = new Map(shortlistEntries.map(e => [e.row.id, e.shortlist?.breakdown]));
   return {
     run,

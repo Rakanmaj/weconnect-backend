@@ -11,6 +11,8 @@ import { requireCompanyPermission } from './company-access.js';
 import { createGrowthRouter, createGrowthAdminRouter, createGrowthFileRouter } from './growth.js';
 import { createCompanyProjectRouter, createEngagementRouter } from './company-projects.js';
 import { createCompanyTalentRouter } from './company-talent.js';
+import { createAdminOperationsRouter } from './admin-operations.js';
+import { createProfileSuggestionsRouter } from './profile-suggestions.js';
 import { createAdminPerformanceRouter, createDeveloperPerformanceRouter } from './project-performance.js';
 
 export function createApp({ pool, config, logger = console, sendMail = createMailer(config) }) {
@@ -52,6 +54,8 @@ export function createApp({ pool, config, logger = console, sendMail = createMai
   app.use('/api/growth-files', rateLimit({ windowMs: 15 * 60 * 1000, limit: 100, standardHeaders: 'draft-8', legacyHeaders: false }), createGrowthFileRouter(pool));
   app.use('/api/company/projects', createCompanyProjectRouter(pool));
   app.use('/api/company/talent', createCompanyTalentRouter(pool));
+  app.use('/api/admin/operations', createAdminOperationsRouter(pool));
+  app.use('/api/profile/suggestions', createProfileSuggestionsRouter(pool));
   app.use('/api/engagements', createEngagementRouter(pool));
   app.use('/api/developer/performance', createDeveloperPerformanceRouter(pool));
   app.use('/api/admin/performance', createAdminPerformanceRouter(pool));

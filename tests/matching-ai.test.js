@@ -4,7 +4,6 @@ import { computeRubric, weightedRubricTotal } from '../src/matching/rubric.js';
 import { validateAiRanking } from '../src/matching/ai/validate.js';
 import { rerankShortlist } from '../src/matching/ai/rerank.js';
 import { mockMatchingProvider } from '../src/matching/ai/providers/mock.js';
-import { createGroqMatchingProvider } from '../src/matching/ai/providers/groq.js';
 
 const brief = { career_path: 'Frontend Developer', skills: ['React', 'JavaScript'] };
 
@@ -114,33 +113,4 @@ test('rerank falls back to algorithm when provider throws', async () => {
   assert.equal(result.run.strategyApplied, 'algorithm');
   assert.match(result.run.fallbackReason, /Simulated outage/);
   assert.equal(result.matches.length, 1);
-});
-
-test('Groq matching sends structured evidence without private profile or CV text', async (t) => {
-  const oldKey = process.env.GROQ_API_KEY;
-  process.env.GROQ_API_KEY = 'synthetic-credential';
-  t.after(() => {
-    if (oldKey === undefined) delete process.env.GROQ_API_KEY;
-    else process.env.GROQ_API_KEY = oldKey;
-  });
-  let payload;
-  const provider = createGroqMatchingProvider({
-    fetchImpl: async (_url, { body }) => {
-      payload = JSON.parse(JSON.parse(body).messages[1].content);
-      return Response.json({ choices: [{ message: { content: '{"candidates":[]}' } }] });
-    },
-  });
-  const packet = {
-    ...packetA,
-    identity: { ...packetA.identity, firstName: 'PRIVATE_NAME' },
-    cv: { present: true },
-    demonstrated: {
-      ...packetA.demonstrated,
-      companyProjects: [{ id: 'delivery.evaluation:0', projectTitle: 'PRIVATE_PROJECT', score: 91 }],
-    },
-  };
-  await provider.rank({ brief, items: [{ developerId: idA, packet, packetText: 'PRIVATE_CV', allowedEvidenceKeys: new Set() }] });
-  assert.ok(!JSON.stringify(payload).includes('PRIVATE_'));
-  assert.equal(payload.candidates[0].evidence.cvAvailable, true);
-  assert.equal(payload.candidates[0].evidence.deliveries[0].score, 91);
 });

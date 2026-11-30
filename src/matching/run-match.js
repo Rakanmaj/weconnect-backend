@@ -4,6 +4,7 @@ import { loadEligibleDevelopers } from './eligible.js';
 import { shortlistCandidates } from './shortlist.js';
 import { rerankShortlist } from './ai/rerank.js';
 import { resolveMatchingProvider } from './ai/resolve-provider.js';
+import { persistBriefEmbedding, persistDeveloperEmbedding } from './embeddings/store.js';
 
 function projectPoolSize(project) {
   const configured = Number(project.matching_pool_size);
@@ -64,6 +65,21 @@ export async function computeProjectMatches(pool, { project, brief, provider, st
     }
   } finally {
     dossierClient.release();
+  }
+
+  try {
+    const embClient = await pool.connect();
+    try {
+      await persistBriefEmbedding(embClient, project.id, brief);
+      for (const row of eligible) {
+        const dossier = dossiersById.get(row.id);
+        if (dossier?.packet) await persistDeveloperEmbedding(embClient, row.id, dossier.packet);
+      }
+    } finally {
+      embClient.release();
+    }
+  } catch {
+    /* embedding persistence is best-effort */
   }
 
   const shortlist = shortlistCandidates(
