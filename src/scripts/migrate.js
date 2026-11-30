@@ -17,6 +17,10 @@ try {
   await pool.query(await readFile(new URL('../../database/008_company_marketplace.sql', import.meta.url), 'utf8'));
   await pool.query(await readFile(new URL('../../database/009_question_results.sql', import.meta.url), 'utf8'));
   await pool.query(await readFile(new URL('../../database/010_project_delivery_and_performance.sql', import.meta.url), 'utf8'));
+  await pool.query(await readFile(new URL('../../database/011_matching_dossiers.sql', import.meta.url), 'utf8'));
+  await pool.query(await readFile(new URL('../../database/012_project_matching_settings.sql', import.meta.url), 'utf8'));
+  await pool.query(await readFile(new URL('../../database/013_cv_extraction_status.sql', import.meta.url), 'utf8'));
+  await pool.query(await readFile(new URL('../../database/014_match_run_audit.sql', import.meta.url), 'utf8'));
   console.log("Learning and company-project schemas are ready.");
 } catch (error) {
   console.error("Schema setup failed:", error.code || error.message);

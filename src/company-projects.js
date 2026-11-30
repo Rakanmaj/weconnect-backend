@@ -4,7 +4,11 @@ import { authenticationRequired, roleRequired } from './auth.js';
 import { requireCompanyPermission } from './company-access.js';
 import { transaction } from './db.js';
 import { fail, validate, validId } from './errors.js';
-import { FIRST_SALARY_FEE, normalizeProjectType, rankDevelopers } from './marketplace.js';
+import { FIRST_SALARY_FEE, normalizeProjectType } from './marketplace.js';
+import { computeProjectMatches } from './matching/run-match.js';
+import { insertProjectMatchRun } from './matching/persist-run.js';
+import { loadLastMatchRun } from './matching/last-run.js';
+import { normalizeProjectMatchRow } from './matching/api/normalize-match.js';
 import { groqJson } from './ai/groq.js';
 import { createDeliveryRouter, loadEngagements, readCompanyDelivery, registerPhaseFeedback, sendCompanyProjectEvidence } from './project-delivery.js';
 import { registerProjectEvaluations } from './project-performance.js';
@@ -108,7 +112,16 @@ async function projectView(client, project) {
     JOIN project_milestones phase ON phase.id=s.milestone_id AND phase.project_id=m.project_id
     WHERE m.project_id=$1 AND m.status IN ('accepted','selected','hired')`, [project.id])).rows;
   const hires = (await client.query('SELECT * FROM project_hires WHERE project_id=$1', [project.id])).rows;
-  return { project, brief, milestones, matches, submissions, hires };
+  const lastMatchRun = await loadLastMatchRun(client, project.id);
+  return {
+    project,
+    brief,
+    milestones,
+    matches: matches.map(normalizeProjectMatchRow),
+    submissions,
+    hires,
+    lastMatchRun,
+  };
 }
 
 export function createCompanyProjectRouter(pool) {
@@ -191,39 +204,80 @@ export function createCompanyProjectRouter(pool) {
 
   router.post('/:id/match', requireCompanyPermission('projects:manage'), async (req, res) => {
     requireVerifiedCompany(req);
-    const view = await transaction(pool, async client => {
-      const project = await loadProject(client, req.user.companyAccess.companyId, req.params.id, true);
-      if (!['ready', 'matched'].includes(project.status)) fail(409, 'Matching requires a published project with no invitations sent.');
-      const brief = (await client.query('SELECT * FROM project_briefs WHERE project_id=$1', [project.id])).rows[0];
-      if (!brief) fail(400, 'Add a project brief before matching.');
-      const developers = (await client.query(`SELECT u.id, u.first_name, u.last_name, d.career_path, d.skills, d.weekly_hours,
-        practice.completions,practice.reviewed_projects,practice.practice_skills,
-        (SELECT max(a.score) FROM growth_attempts a JOIN growth_activities g ON g.id=a.activity_id
-          JOIN growth_activity_versions av ON av.activity_id=a.activity_id AND av.version=a.version
-          WHERE a.user_id=u.id AND g.kind='assessment' AND a.status='passed' AND d.career_path=ANY(av.career_paths)) AS placement_score
-        FROM users u JOIN developer_profiles d ON d.user_id=u.id
-        JOIN account_verifications v ON v.user_id=u.id AND v.status='verified'
-        CROSS JOIN LATERAL (
-          SELECT count(*)::int AS completions,
-            count(*) FILTER (WHERE a.kind='project')::int AS reviewed_projects,
-            coalesce(array_agg(DISTINCT s.name::text) FILTER (WHERE s.id IS NOT NULL),ARRAY[]::text[]) AS practice_skills
-          FROM growth_completions c JOIN growth_activities a ON a.id=c.activity_id
-          LEFT JOIN growth_skills s ON s.id=a.skill_id WHERE c.user_id=u.id
-        ) practice
-        WHERE u.role='developer' AND u.account_status='active' AND ($1::smallint IS NULL OR d.weekly_hours >= $1)`, [project.weekly_hours])).rows;
-      const top = rankDevelopers(brief, developers);
-      if (!top.length) fail(409, 'No verified developers are available to match yet.');
-      await client.query('DELETE FROM project_matches WHERE project_id=$1 AND status=$2', [project.id, 'proposed']);
-      for (let index = 0; index < top.length; index += 1) {
-        const match = top[index];
-        const evidence = {
-          weeklyHours: match.weekly_hours, placementScore: match.placement_score === null ? null : Number(match.placement_score),
-          completions: match.completions, reviewedProjects: match.reviewed_projects, practiceSkills: match.practice_skills,
-        };
-        await client.query(`INSERT INTO project_matches(project_id,developer_id,rank,total_score,breakdown,reasons,candidate_evidence)
-          VALUES($1,$2,$3,$4,$5,$6,$7)`,
-        [project.id, match.id, index + 1, match.total, JSON.stringify(match.breakdown), match.reasons, JSON.stringify(evidence)]);
+    const companyId = req.user.companyAccess.companyId;
+    const projectId = req.params.id;
+    const previewClient = await pool.connect();
+    let projectSnapshot;
+    let brief;
+    try {
+      projectSnapshot = await loadProject(previewClient, companyId, projectId);
+      if (!['ready', 'matched'].includes(projectSnapshot.status)) {
+        fail(409, 'Matching requires a published project with no invitations sent.');
       }
+      brief = (await previewClient.query('SELECT * FROM project_briefs WHERE project_id=$1', [projectId])).rows[0];
+      if (!brief) fail(400, 'Add a project brief before matching.');
+    } finally {
+      previewClient.release();
+    }
+
+    const computed = await computeProjectMatches(pool, { project: projectSnapshot, brief });
+
+    async function recordFailedRun(message) {
+      await transaction(pool, async client => {
+        await insertProjectMatchRun(client, projectSnapshot.id, {
+          ...computed.run,
+          executionStatus: 'failed',
+          aiSucceeded: false,
+          strategyApplied: computed.run?.strategyApplied || 'algorithm',
+        }, {
+          durationMs: computed.durationMs,
+          startedAt: computed.startedAt,
+          finishedAt: computed.finishedAt,
+          errorMessage: message,
+        });
+      });
+    }
+
+    if (!computed.ok) {
+      await recordFailedRun(computed.message);
+      fail(409, computed.message);
+    }
+    if (!computed.matches.length) {
+      const message = 'No verified developers are available to match yet.';
+      await recordFailedRun(message);
+      fail(409, message);
+    }
+
+    const view = await transaction(pool, async client => {
+      const project = await loadProject(client, companyId, projectId, true);
+      if (!['ready', 'matched'].includes(project.status)) fail(409, 'Matching requires a published project with no invitations sent.');
+      const matches = computed.matches;
+
+      await client.query('DELETE FROM project_matches WHERE project_id=$1 AND status=$2', [project.id, 'proposed']);
+      for (const match of matches) {
+        const legacyBreakdown = {
+          ...match.breakdown,
+          shortlist: match.candidateEvidence?.matching?.shortlistBreakdown || {},
+        };
+        await client.query(
+          `INSERT INTO project_matches(project_id,developer_id,rank,total_score,breakdown,reasons,candidate_evidence)
+           VALUES($1,$2,$3,$4,$5,$6,$7)`,
+          [
+            project.id,
+            match.developerId,
+            match.rank,
+            match.totalScore,
+            JSON.stringify(legacyBreakdown),
+            match.reasons,
+            JSON.stringify(match.candidateEvidence),
+          ],
+        );
+      }
+      await insertProjectMatchRun(client, project.id, computed.run, {
+        durationMs: computed.durationMs,
+        startedAt: computed.startedAt,
+        finishedAt: computed.finishedAt,
+      });
       await client.query("UPDATE company_projects SET status='matched' WHERE id=$1", [project.id]);
       return projectView(client, { ...project, status: 'matched' });
     });

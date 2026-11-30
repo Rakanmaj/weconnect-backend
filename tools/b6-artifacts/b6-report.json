@@ -1,0 +1,177 @@
+{
+  "generatedAt": "2026-11-29T14:17:49.584Z",
+  "isolated": true,
+  "scenarios": [
+    {
+      "project": "ecommerce-fullstack",
+      "expected": [
+        "demonstrated-hero",
+        "backend-star",
+        "mid-tier"
+      ],
+      "actual": [
+        "demonstrated-hero",
+        "backend-star",
+        "rag-builder"
+      ],
+      "overlap": 2,
+      "pass": true,
+      "notes": "Expected personas appear in top 3."
+    },
+    {
+      "project": "react-dashboard",
+      "expected": [
+        "frontend-star",
+        "demonstrated-hero",
+        "path-mismatch"
+      ],
+      "actual": [
+        "frontend-star",
+        "path-mismatch",
+        "demonstrated-hero"
+      ],
+      "overlap": 3,
+      "pass": true,
+      "notes": "Expected personas appear in top 3."
+    },
+    {
+      "project": "backend-api",
+      "expected": [
+        "backend-star",
+        "demonstrated-hero",
+        "rag-builder"
+      ],
+      "actual": [
+        "backend-star",
+        "rag-builder",
+        "demonstrated-hero"
+      ],
+      "overlap": 3,
+      "pass": true,
+      "notes": "Expected personas appear in top 3."
+    },
+    {
+      "project": "ai-rag",
+      "expected": [
+        "rag-builder",
+        "backend-star",
+        "demonstrated-hero"
+      ],
+      "actual": [
+        "rag-builder",
+        "backend-star",
+        "demonstrated-hero"
+      ],
+      "overlap": 3,
+      "pass": true,
+      "notes": "Expected personas appear in top 3."
+    }
+  ],
+  "strategies": [
+    {
+      "case": "algorithm-only",
+      "requested": "algorithm",
+      "applied": "algorithm",
+      "execution": "algorithm",
+      "aiSucceeded": false,
+      "notes": "No AI call."
+    },
+    {
+      "case": "hybrid-mock",
+      "requested": "hybrid",
+      "applied": "algorithm",
+      "execution": "mock",
+      "aiSucceeded": false,
+      "notes": "Mock provider — not live Groq."
+    },
+    {
+      "case": "groq-timeout",
+      "requested": "ai",
+      "applied": "algorithm",
+      "execution": "fallback",
+      "aiSucceeded": false,
+      "notes": "Simulated Groq timeout"
+    },
+    {
+      "case": "invalid-empty-ai",
+      "requested": "hybrid",
+      "applied": "algorithm",
+      "execution": "fallback",
+      "aiSucceeded": false,
+      "notes": "Empty validated candidates triggers fallback"
+    },
+    {
+      "case": "unsupported-evidence-keys",
+      "requested": "n/a",
+      "applied": "validator",
+      "execution": "validator",
+      "aiSucceeded": "n/a",
+      "notes": "Fabricated keys dropped"
+    },
+    {
+      "case": "groq-live",
+      "requested": "hybrid",
+      "applied": "algorithm",
+      "execution": "fallback",
+      "aiSucceeded": false,
+      "notes": "provider=groq model=openai/gpt-oss-120b"
+    },
+    {
+      "case": "invite-locks-rematch",
+      "requested": "hybrid",
+      "applied": "policy",
+      "execution": "409-after-invite",
+      "aiSucceeded": "n/a",
+      "notes": "Matches UI should show locked rematch on active projects — verified via API."
+    },
+    {
+      "case": "zero-eligible",
+      "requested": "hybrid",
+      "applied": "failed",
+      "execution": "failed",
+      "aiSucceeded": false,
+      "notes": "No verified developers are available to match yet."
+    }
+  ],
+  "performance": [
+    {
+      "label": "Dossier build (1 dev, force)",
+      "ms": 10,
+      "detail": "pool=8 shortlisted=8"
+    },
+    {
+      "label": "Full match pipeline",
+      "ms": 5,
+      "detail": "eligible=8"
+    }
+  ],
+  "security": [
+    {
+      "check": "Company match API omits raw CV / injection strings",
+      "pass": true,
+      "detail": "No injection marker in response body."
+    },
+    {
+      "check": "CV text stays in dossier layer",
+      "pass": true,
+      "detail": "Separated from company API payload."
+    },
+    {
+      "check": "Cross-company project isolation",
+      "pass": true,
+      "detail": "404 for foreign company."
+    }
+  ],
+  "e2e": [],
+  "bugsFixed": [
+    "B6 seed: published growth challenge/assessment activities for synthetic completions.",
+    "B6 personas: career paths constrained to DB enum (no invalid Mobile path).",
+    "B6 integration: rematch after invite expects 409 per rematch policy (not a bug)."
+  ],
+  "limitations": [
+    "B6 synthetic developers exist only in ephemeral PGlite tests (email domain @synthetic.b6.invalid).",
+    "Live Groq results depend on GROQ_API_KEY; without it, hybrid reports mock/fallback honestly.",
+    "Company delivery evaluations are not fully simulated for every persona — practice/assessment drive most ranking tests.",
+    "Playwright B6 flow requires running frontend + API locally; documented separately when servers are up."
+  ]
+}

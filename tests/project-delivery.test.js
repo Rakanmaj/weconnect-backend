@@ -25,7 +25,15 @@ const form = {
 before(async () => {
   fixture = await testDatabase();
   const schema = name => readFile(new URL('../database/' + name, import.meta.url), 'utf8');
-  for (const name of ['003_developer_growth.sql','008_company_marketplace.sql','010_project_delivery_and_performance.sql']) {
+  for (const name of [
+    '003_developer_growth.sql',
+    '008_company_marketplace.sql',
+    '010_project_delivery_and_performance.sql',
+    '011_matching_dossiers.sql',
+    '012_project_matching_settings.sql',
+    '013_cv_extraction_status.sql',
+    '014_match_run_audit.sql',
+  ]) {
     await fixture.db.exec(await schema(name));
   }
   await fixture.db.exec(await schema('010_project_delivery_and_performance.sql'));

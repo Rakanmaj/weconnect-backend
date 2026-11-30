@@ -1,0 +1,104 @@
+import { rankDevelopers } from '../marketplace.js';
+
+const RELATED_PATHS = {
+  'Full-Stack Developer': new Set(['Frontend Developer', 'Backend Developer', 'Full-Stack Developer']),
+  'Frontend Developer': new Set(['Frontend Developer', 'Full-Stack Developer']),
+  'Backend Developer': new Set(['Backend Developer', 'Full-Stack Developer']),
+};
+
+function normalizeSkill(value) {
+  return String(value || '').trim().toLowerCase();
+}
+
+function skillOverlapScore(wanted, claimed, demonstrated) {
+  if (!wanted.size) return { score: 0, demonstratedHits: 0, claimedHits: 0 };
+  let demonstratedHits = 0;
+  let claimedHits = 0;
+  for (const skill of wanted) {
+    if (demonstrated.has(skill)) demonstratedHits += 1;
+    else if (claimed.has(skill)) claimedHits += 1;
+  }
+  const score = (demonstratedHits * 2 + claimedHits) / (wanted.size * 2);
+  return { score, demonstratedHits, claimedHits };
+}
+
+function pathAffinity(briefPath, developerPath) {
+  if (!briefPath || !developerPath) return 0.35;
+  if (briefPath === developerPath) return 1;
+  const related = RELATED_PATHS[briefPath];
+  if (related?.has(developerPath)) return 0.75;
+  return 0.4;
+}
+
+function deliveryScore(packet) {
+  const evals = packet?.demonstrated?.companyProjects || [];
+  if (!evals.length) return 0;
+  const completed = evals.filter(row => row.outcome === 'completed');
+  const avg = completed.length
+    ? completed.reduce((sum, row) => sum + Number(row.score || 0), 0) / completed.length
+    : 0;
+  return Math.min(1, (completed.length * 0.15) + (avg / 100) * 0.5);
+}
+
+function assessmentScore(packet) {
+  const rows = packet?.demonstrated?.assessments || [];
+  if (!rows.length) return null;
+  const best = Math.max(...rows.map(row => Number(row.bestScore || 0)));
+  return Math.min(1, best / 100);
+}
+
+/** Multi-signal shortlist; does not hard-exclude on career path or missing skill tags. */
+export function scoreForShortlist(brief, row, packet) {
+  const wanted = new Set((brief.skills || []).map(normalizeSkill));
+  const claimed = new Set((packet?.claimed?.skills || row.skills || []).map(normalizeSkill));
+  const demonstrated = new Set((packet?.demonstrated?.skills || row.practice_skills || []).map(normalizeSkill));
+  const skills = skillOverlapScore(wanted, claimed, demonstrated);
+  const path = pathAffinity(brief.career_path, row.career_path || packet?.identity?.careerPath);
+  const practice = Math.min(1, Number(packet?.demonstrated?.completionCount ?? row.completions ?? 0) / 8);
+  const placement = row.placement_score == null ? null : Math.min(1, Number(row.placement_score) / 100);
+  const assessment = assessmentScore(packet);
+  const delivery = deliveryScore(packet);
+  const milestones = Math.min(1, Number(packet?.demonstrated?.milestonesAccepted ?? 0) / 5);
+
+  const placementComponent = assessment ?? placement ?? 0.25;
+  const total = (
+    skills.score * 0.32 +
+    path * 0.12 +
+    practice * 0.18 +
+    placementComponent * 0.2 +
+    delivery * 0.12 +
+    milestones * 0.06
+  );
+
+  return {
+    developerId: row.id,
+    total: Math.round(total * 10000) / 100,
+    breakdown: {
+      skillsDemonstrated: Math.round(skills.demonstratedHits),
+      skillsClaimedOnly: Math.round(skills.claimedHits),
+      pathFit: Math.round(path * 100),
+      labPractice: Math.round(practice * 100),
+      assessments: assessment == null ? null : Math.round(assessment * 100),
+      deliveryHistory: Math.round(delivery * 100),
+      milestones: Math.round(milestones * 100),
+    },
+  };
+}
+
+export function shortlistCandidates(brief, rows, dossiersById, limit = 20) {
+  const scored = rows.map(row => {
+    const packet = dossiersById.get(row.id)?.packet;
+    return { row, shortlist: scoreForShortlist(brief, row, packet) };
+  });
+  scored.sort((a, b) => b.shortlist.total - a.shortlist.total || String(a.row.id).localeCompare(String(b.row.id)));
+  const top = scored.slice(0, limit);
+  const legacy = rankDevelopers(brief, rows);
+  const legacyTopId = legacy[0]?.id;
+  const inShortlist = top.some(entry => entry.row.id === legacyTopId);
+  return { candidates: top, legacyAlgorithmTopIncluded: inShortlist, poolSize: rows.length };
+}
+
+/** Hook for future embedding retrieval — same interface as shortlist pre-step. */
+export function embeddingShortlistPlaceholder() {
+  return { ready: false, reason: 'Embedding tables exist but retrieval is not enabled in v1.' };
+}

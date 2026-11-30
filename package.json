@@ -12,11 +12,15 @@
     "lint": "eslint .",
     "db:migrate": "node src/scripts/migrate.js",
     "db:seed": "node src/scripts/seed-demo.js",
+    "db:seed-presentation": "node src/scripts/seed-presentation.js",
     "db:seed-exam-bank": "node src/scripts/seed-exam-bank-local.js",
     "ai:fill-milestone": "node src/scripts/fill-milestone-bank.js",
     "auth:create-admin": "node src/scripts/create-admin.js",
     "db:upgrade-existing": "node src/scripts/upgrade-existing-local.js",
-    "test:lab-privacy": "node tools/check-lab-privacy.mjs"
+    "test:lab-privacy": "node tools/check-lab-privacy.mjs",
+    "test:e2e-project-flow": "node tools/e2e-project-flow.mjs",
+    "test:b6": "node --test --test-concurrency=1 tests/matching-b6-validation.test.js",
+    "validate:b6": "node tools/b6-validate.mjs"
   },
   "dependencies": {
     "acorn": "^8.19.0",
@@ -27,13 +31,14 @@
     "helmet": "^8.3.0",
     "multer": "^2.5.0",
     "nodemailer": "^10.3.1",
+    "pdf-parse": "^2.4.5",
     "pg": "^8.23.1",
     "quickjs-emscripten": "^0.32.0",
     "zod": "^4.4.3"
   },
   "devDependencies": {
     "@electric-sql/pglite": "^0.5.11",
-    "supertest": "^7.3.1",
-    "eslint": "9.39.5"
+    "eslint": "9.39.5",
+    "supertest": "^7.3.1"
   }
 }

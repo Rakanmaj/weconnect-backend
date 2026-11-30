@@ -7,6 +7,7 @@ import { fail, validId, validate } from './errors.js';
 import { careerSchema, companySchema, developerSchema, reviewSchema } from './profile-validation.js';
 import { profileOwnerId, requireCompanyPermission, resolveCompanyWorkspace } from './company-access.js';
 import { overallLevel } from './growth-grading.js';
+import { applyCvUpload, onCvFileRemoved, prepareCvExtraction } from './matching/cv/sync.js';
 
 function profileAccess(req, res, next) {
   if (req.user.role === 'company') return requireCompanyPermission('company:manage')(req, res, next);
@@ -154,8 +155,11 @@ export function createFileRouter(pool) {
     if (req.params.kind === 'avatar' && (mime === 'application/pdf' || file.size > 2 * 1024 * 1024)) fail(400, 'Profile photos must be PNG or JPEG no larger than 2 MB.');
     const extension = mime === 'application/pdf' ? '.pdf' : mime === 'image/png' ? '.png' : '.jpg';
     const name = file.originalname.replace(/\\/g, '/').split('/').pop().replace(/[^\p{L}\p{N}_. -]/gu, '_').slice(0, 170).replace(/\.[^.]*$/, '') + extension;
+    const ownerId = profileOwnerId(req.user);
+    const cvPrepared = req.params.kind === 'cv' && req.user.role === 'developer'
+      ? await prepareCvExtraction(pool, ownerId, file.buffer, mime)
+      : null;
     const saved = await transaction(pool, async client => {
-      const ownerId = profileOwnerId(req.user);
       await lockUser(client, ownerId);
       await checkCompanyWrite(client, req.user);
       const { rows } = await client.query('SELECT count(*)::int AS count,coalesce(sum(byte_size),0)::int AS bytes FROM public.profile_files WHERE user_id=$1', [ownerId]);
@@ -163,6 +167,7 @@ export function createFileRouter(pool) {
       if (['cv','avatar'].includes(req.params.kind)) await client.query('DELETE FROM public.profile_files WHERE user_id=$1 AND kind=$2', [ownerId, req.params.kind]);
       const inserted = await client.query(`INSERT INTO public.profile_files(user_id,kind,original_name,mime_type,byte_size,content)
         VALUES($1,$2,$3,$4,$5,$6) RETURNING ${FILE_SELECT}`, [ownerId, req.params.kind, name, mime, file.size, file.buffer]);
+      if (cvPrepared) await applyCvUpload(client, ownerId, { fileId: inserted.rows[0].id, prepared: cvPrepared });
       if (req.params.kind !== 'avatar') await invalidateVerification(client, ownerId, req.user.id);
       return inserted.rows[0];
     });
@@ -188,6 +193,7 @@ export function createFileRouter(pool) {
       await checkCompanyWrite(client, req.user);
       const file = await client.query('DELETE FROM public.profile_files WHERE id=$1 AND user_id=$2 RETURNING kind', [validId(req.params.id) ? req.params.id : null, ownerId]);
       if (!file.rows[0]) fail(404, 'File not found.');
+      if (file.rows[0].kind === 'cv' && req.user.role === 'developer') await onCvFileRemoved(client, ownerId);
       if (file.rows[0].kind !== 'avatar') await invalidateVerification(client, ownerId, req.user.id);
     });
     res.status(204).end();
