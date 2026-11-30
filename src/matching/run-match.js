@@ -1,0 +1,100 @@
+import { matchingConfig } from './config.js';
+import { ensureDeveloperDossier } from './dossier/store.js';
+import { loadEligibleDevelopers } from './eligible.js';
+import { shortlistCandidates } from './shortlist.js';
+import { rerankShortlist } from './ai/rerank.js';
+import { resolveMatchingProvider } from './ai/resolve-provider.js';
+
+function projectPoolSize(project) {
+  const configured = Number(project.matching_pool_size);
+  const fallback = matchingConfig().shortlistSize;
+  const size = Number.isFinite(configured) ? configured : fallback;
+  return Math.min(50, Math.max(5, size));
+}
+
+/**
+ * Full matching pipeline (no DB writes). Safe to run outside transactions (includes optional AI calls).
+ */
+export async function computeProjectMatches(pool, { project, brief, provider, strategy } = {}) {
+  const startedAt = new Date();
+  const t0 = Date.now();
+  const client = await pool.connect();
+  let eligible;
+  try {
+    eligible = await loadEligibleDevelopers(client, project);
+  } finally {
+    client.release();
+  }
+
+  const cfg = matchingConfig();
+  const strategyRequested = strategy || cfg.strategy;
+  const runMeta = {
+    strategyRequested,
+    strategyApplied: strategyRequested,
+    provider: '',
+    model: cfg.aiModel,
+    fallbackReason: '',
+    rubricVersion: cfg.rubricVersion,
+    poolEligible: eligible.length,
+    poolShortlisted: 0,
+    executionStatus: 'algorithm',
+    aiSucceeded: false,
+  };
+
+  if (!eligible.length) {
+    return {
+      ok: false,
+      code: 'NO_ELIGIBLE',
+      message: 'No verified developers are available to match yet.',
+      run: runMeta,
+      matches: [],
+      durationMs: Date.now() - t0,
+      startedAt,
+      finishedAt: new Date(),
+    };
+  }
+
+  const dossiersById = new Map();
+  const dossierClient = await pool.connect();
+  try {
+    for (const row of eligible) {
+      const dossier = await ensureDeveloperDossier(dossierClient, row.id);
+      if (!dossier?.packet) continue;
+      dossiersById.set(row.id, { packet: dossier.packet, packetText: dossier.packetText || '' });
+    }
+  } finally {
+    dossierClient.release();
+  }
+
+  const shortlist = shortlistCandidates(
+    brief,
+    eligible.filter(row => dossiersById.has(row.id)),
+    dossiersById,
+    projectPoolSize(project),
+  );
+  runMeta.poolShortlisted = shortlist.candidates.length;
+
+  const resolvedProvider = provider || resolveMatchingProvider();
+  const reranked = await rerankShortlist({
+    brief,
+    shortlistEntries: shortlist.candidates,
+    dossiersById,
+    strategy: strategyRequested,
+    provider: resolvedProvider,
+    poolEligible: eligible.length,
+  });
+
+  Object.assign(runMeta, reranked.run);
+  const finishedAt = new Date();
+
+  return {
+    ok: true,
+    run: runMeta,
+    matches: reranked.matches,
+    durationMs: Date.now() - t0,
+    startedAt,
+    finishedAt,
+    eligibleCount: eligible.length,
+    shortlistCount: shortlist.candidates.length,
+  };
+}

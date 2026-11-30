@@ -36,7 +36,12 @@ async function profile(actor, extra={}) {
   return request(app).put('/api/profile').set('Origin',origin).set('Cookie',actor.cookie).send({...data,...extra});
 }
 before(async()=>{
-  fixture=await testDatabase(); hash=await hashPassword(password);
+  fixture=await testDatabase();
+  await fixture.db.exec('CREATE TABLE IF NOT EXISTS schema_migrations (name text PRIMARY KEY)');
+  await fixture.db.exec(await readFile(new URL('../database/008_company_marketplace.sql', import.meta.url), 'utf8'));
+  await fixture.db.exec(await readFile(new URL('../database/011_matching_dossiers.sql', import.meta.url), 'utf8'));
+  await fixture.db.exec(await readFile(new URL('../database/013_cv_extraction_status.sql', import.meta.url), 'utf8'));
+  hash=await hashPassword(password);
   app=createApp({pool:fixture.pool,config,logger:{error(){}},sendMail:async message=>{mail.push(message);}});
   dev=await person('developer','developer'); other=await person('other','developer'); company=await person('owner','company'); member={email:'member@example.com'}; admin=await person('admin','admin');
 });

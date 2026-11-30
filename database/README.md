@@ -73,9 +73,10 @@ ORDER BY created_at DESC;
 
 ## Optional presentation accounts
 
-For your local presentation, set `ALLOW_DEMO_SEED=true` in `.env` and run
-`npm run db:seed` once. Existing accounts and passwords are never overwritten.
-Then set `ALLOW_DEMO_SEED=false` again.
+For your local presentation, set `ALLOW_DEMO_SEED=true` or `ALLOW_PRESENTATION_SEED=true`
+in `.env` and run `npm run db:seed-presentation` once (full dataset) or
+`npm run db:seed` for three minimal accounts only. Existing accounts and passwords
+are never overwritten. Then disable the flag again. See [docs/PRESENTATION_SEED.md](../docs/PRESENTATION_SEED.md).
 
 | Role | Email | Default password |
 | --- | --- | --- |
