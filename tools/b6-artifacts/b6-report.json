@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-11-29T14:17:49.584Z",
+  "generatedAt": "2026-11-30T11:21:12.932Z",
   "isolated": true,
   "scenarios": [
     {
@@ -12,7 +12,8 @@
       "actual": [
         "demonstrated-hero",
         "backend-star",
-        "rag-builder"
+        "rag-builder",
+        "frontend-star"
       ],
       "overlap": 2,
       "pass": true,
@@ -28,7 +29,8 @@
       "actual": [
         "frontend-star",
         "path-mismatch",
-        "demonstrated-hero"
+        "demonstrated-hero",
+        "backend-star"
       ],
       "overlap": 3,
       "pass": true,
@@ -44,7 +46,8 @@
       "actual": [
         "backend-star",
         "rag-builder",
-        "demonstrated-hero"
+        "demonstrated-hero",
+        "frontend-star"
       ],
       "overlap": 3,
       "pass": true,
@@ -60,7 +63,8 @@
       "actual": [
         "rag-builder",
         "backend-star",
-        "demonstrated-hero"
+        "demonstrated-hero",
+        "frontend-star"
       ],
       "overlap": 3,
       "pass": true,
@@ -111,9 +115,9 @@
     {
       "case": "groq-live",
       "requested": "hybrid",
-      "applied": "algorithm",
-      "execution": "fallback",
-      "aiSucceeded": false,
+      "applied": "hybrid",
+      "execution": "live_ai",
+      "aiSucceeded": true,
       "notes": "provider=groq model=openai/gpt-oss-120b"
     },
     {
@@ -136,12 +140,12 @@
   "performance": [
     {
       "label": "Dossier build (1 dev, force)",
-      "ms": 10,
+      "ms": 19,
       "detail": "pool=8 shortlisted=8"
     },
     {
       "label": "Full match pipeline",
-      "ms": 5,
+      "ms": 11,
       "detail": "eligible=8"
     }
   ],

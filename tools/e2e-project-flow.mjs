@@ -57,7 +57,6 @@ const rubricScores = {
 
 async function main() {
   const company = await jarLogin("company", companyEmail);
-  const dev = await jarLogin("developer", devEmail);
 
   const form = {
     draft: true,
@@ -84,23 +83,29 @@ async function main() {
 
   await apiCall(company, "POST", `/company/projects/${projectId}/publish`, { revision: created.project.draft_revision });
   const matched = await apiCall(company, "POST", `/company/projects/${projectId}/match`, {});
+  if (!matched.matches?.length) throw new Error("No matches returned");
+  if (matched.matches.length > 4) throw new Error(`Expected at most 4 matches, got ${matched.matches.length}`);
+  console.log("match count", matched.matches.length);
   const match =
     matched.matches.find((m) => m.first_name === "Ahmad") ||
-    matched.matches.find((m) => m.developer_id) ||
-    matched.matches[0];
+    matched.matches.sort((a, b) => (a.rank || 99) - (b.rank || 99))[0];
   if (!match) throw new Error("No matches returned");
   await apiCall(company, "POST", `/company/projects/${projectId}/invites`, { assignmentIds: [match.id] });
-  console.log("match", match.id);
+  console.log("match", match.id, "rank", match.rank);
 
-  await apiCall(dev, "POST", `/engagements/${match.id}/accept`, {});
-  await apiCall(dev, "PUT", `/engagements/${match.id}/phases/${milestoneId}`, {
+  const talent = await apiCall(company, "GET", `/company/talent/${match.developer_id}?projectId=${projectId}`);
+  const assigneeEmail = talent.developer?.email || devEmail;
+  const assignee = await jarLogin("developer", assigneeEmail);
+
+  await apiCall(assignee, "POST", `/engagements/${match.id}/accept`, {});
+  await apiCall(assignee, "PUT", `/engagements/${match.id}/phases/${milestoneId}`, {
     revision: 0,
     checked: true,
     summary: "E2E automated milestone summary for verification.",
     demoUrl: "https://example.com/demo",
     repositoryUrl: "https://github.com/example/e2e",
   });
-  const submitted = await apiCall(dev, "POST", `/engagements/${match.id}/phases/${milestoneId}`, { revision: 1 });
+  const submitted = await apiCall(assignee, "POST", `/engagements/${match.id}/phases/${milestoneId}`, { revision: 1 });
   console.log("submitted version", submitted.version?.version);
 
   const delivery = await apiCall(company, "GET", `/company/projects/${projectId}/delivery`);

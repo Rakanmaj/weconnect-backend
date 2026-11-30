@@ -5,6 +5,20 @@ import { fail, validId } from './errors.js';
 import { overallLevel } from './growth-grading.js';
 import { loadDemonstratedGrowth } from './matching/dossier/sources.js';
 
+const FILE_SELECT = 'id, kind, original_name AS name, mime_type AS "mimeType", byte_size AS size, created_at AS "createdAt"';
+
+async function assertCompanyTalentAccess(pool, companyId, developerId) {
+  const { rows } = await pool.query(
+    `SELECT 1
+     FROM project_matches m
+     JOIN company_projects p ON p.id = m.project_id
+     WHERE m.developer_id = $1 AND p.company_user_id = $2
+     LIMIT 1`,
+    [developerId, companyId],
+  );
+  if (!rows[0]) fail(404, 'Developer not found in your talent pool.');
+}
+
 async function loadPlatformSkills(client, developerId, careerPath) {
   const { rows } = await client.query(
     `SELECT s.name,
@@ -38,6 +52,8 @@ async function loadPlatformSkills(client, developerId, careerPath) {
 }
 
 export async function loadCompanyDeveloperProfile(pool, companyId, developerId) {
+  await assertCompanyTalentAccess(pool, companyId, developerId);
+
   const client = await pool.connect();
   try {
     const { rows: [core] } = await client.query(
@@ -48,15 +64,9 @@ export async function loadCompanyDeveloperProfile(pool, companyId, developerId) 
         v.status AS verification_status
        FROM users u
        JOIN developer_profiles d ON d.user_id = u.id
-       JOIN account_verifications v ON v.user_id = u.id AND v.status = 'verified'
-       WHERE u.id = $1 AND u.role = 'developer' AND u.account_status = 'active'
-         AND EXISTS (
-           SELECT 1 FROM project_matches m
-           JOIN company_projects p ON p.id = m.project_id
-           WHERE m.developer_id = u.id AND p.company_user_id = $2
-             AND m.status IN ('proposed','invited','accepted','selected','hired')
-         )`,
-      [developerId, companyId],
+       LEFT JOIN account_verifications v ON v.user_id = u.id
+       WHERE u.id = $1 AND u.role = 'developer' AND u.account_status = 'active'`,
+      [developerId],
     );
     if (!core) fail(404, 'Developer not found.');
 
@@ -68,10 +78,10 @@ export async function loadCompanyDeveloperProfile(pool, companyId, developerId) 
       ]),
     ];
 
-    const { rows: [documents] } = await client.query(
-      `SELECT count(*) FILTER (WHERE kind = 'cv') > 0 AS cv_available,
-              count(*) FILTER (WHERE kind = 'certificate')::int AS certificates
-       FROM profile_files WHERE user_id = $1 AND kind IN ('cv', 'certificate')`,
+    const { rows: files } = await client.query(
+      `SELECT ${FILE_SELECT} FROM profile_files
+       WHERE user_id = $1 AND kind IN ('cv', 'certificate')
+       ORDER BY created_at DESC`,
       [developerId],
     );
 
@@ -131,7 +141,11 @@ export async function loadCompanyDeveloperProfile(pool, companyId, developerId) 
           score: row.score == null ? null : Number(row.score),
         })),
       },
-      documents: { cvAvailable: documents.cv_available, certificates: documents.certificates },
+      files,
+      cv: {
+        available: files.some(f => f.kind === 'cv'),
+        fileId: files.find(f => f.kind === 'cv')?.id || null,
+      },
     };
   } finally {
     client.release();
@@ -146,6 +160,24 @@ export function createCompanyTalentRouter(pool) {
     if (!validId(req.params.developerId)) fail(404, 'Developer not found.');
     const companyId = req.user.companyAccess.companyId;
     res.json(await loadCompanyDeveloperProfile(pool, companyId, req.params.developerId));
+  });
+
+  router.get('/:developerId/cv', async (req, res) => {
+    if (!validId(req.params.developerId)) fail(404, 'Developer not found.');
+    const companyId = req.user.companyAccess.companyId;
+    await assertCompanyTalentAccess(pool, companyId, req.params.developerId);
+    const { rows } = await pool.query(
+      `SELECT f.original_name, f.mime_type, f.content
+       FROM profile_files f
+       WHERE f.user_id = $1 AND f.kind = 'cv'
+       ORDER BY f.created_at DESC
+       LIMIT 1`,
+      [req.params.developerId],
+    );
+    if (!rows[0]) fail(404, 'No CV on file for this developer.');
+    res.type(rows[0].mime_type).attachment(rows[0].original_name);
+    res.set('Content-Security-Policy', "default-src 'none'; sandbox");
+    res.send(Buffer.from(rows[0].content));
   });
 
   return router;

@@ -311,7 +311,8 @@ export function createCompanyProjectRouter(pool) {
 
   router.get('/:id/evidence/:fileId', requireCompanyPermission('evaluations:manage'), async (req, res) => {
     const project = await loadProject(pool, req.user.companyAccess.companyId, req.params.id);
-    await sendCompanyProjectEvidence(pool, res, project.id, req.params.fileId);
+    const inline = req.query.view === 'inline' || req.query.inline === '1';
+    await sendCompanyProjectEvidence(pool, res, project.id, req.params.fileId, { inline });
   });
 
   router.post('/:id/assignments/:assignmentId/eliminate', requireCompanyPermission('projects:manage'), async (req, res) => {

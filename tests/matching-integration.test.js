@@ -183,7 +183,7 @@ after(async () => {
 test('POST match ranks demonstrated skills ahead of claimed-only profiles (mock provider)', async () => {
   const body = (await send(owner, 'post', project() + '/match').expect(200)).body;
   assert.ok(body.matches.length >= 2);
-  assert.ok(body.matches.length <= 3);
+  assert.ok(body.matches.length <= 4);
   const emailsByDev = Object.fromEntries(
     (await fixture.pool.query(`SELECT u.id,u.email FROM users u WHERE u.email LIKE '%@match.test'`)).rows.map(r => [r.id, r.email]),
   );

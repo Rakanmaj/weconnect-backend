@@ -21,6 +21,7 @@ try {
   await pool.query(await readFile(new URL('../../database/012_project_matching_settings.sql', import.meta.url), 'utf8'));
   await pool.query(await readFile(new URL('../../database/013_cv_extraction_status.sql', import.meta.url), 'utf8'));
   await pool.query(await readFile(new URL('../../database/014_match_run_audit.sql', import.meta.url), 'utf8'));
+  await pool.query(await readFile(new URL('../../database/015_profile_suggestions.sql', import.meta.url), 'utf8'));
   console.log("Learning and company-project schemas are ready.");
 } catch (error) {
   console.error("Schema setup failed:", error.code || error.message);

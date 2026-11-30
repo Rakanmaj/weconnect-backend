@@ -1,4 +1,6 @@
 import { rankDevelopers } from '../marketplace.js';
+import { expandSkillTerms } from './embeddings/skill-catalog.js';
+import { embeddingSimilarityForMatch, embeddingStatus } from './embeddings/store.js';
 
 const RELATED_PATHS = {
   'Full-Stack Developer': new Set(['Frontend Developer', 'Backend Developer', 'Full-Stack Developer']),
@@ -10,15 +12,19 @@ function normalizeSkill(value) {
   return String(value || '').trim().toLowerCase();
 }
 
-function skillOverlapScore(wanted, claimed, demonstrated) {
+function skillOverlapScore(wantedSkills, claimedSkills, demonstratedSkills) {
+  const wanted = expandSkillTerms(wantedSkills);
   if (!wanted.size) return { score: 0, demonstratedHits: 0, claimedHits: 0 };
+  const claimed = expandSkillTerms(claimedSkills);
+  const demonstrated = expandSkillTerms(demonstratedSkills);
   let demonstratedHits = 0;
   let claimedHits = 0;
   for (const skill of wanted) {
     if (demonstrated.has(skill)) demonstratedHits += 1;
     else if (claimed.has(skill)) claimedHits += 1;
   }
-  const score = (demonstratedHits * 2 + claimedHits) / (wanted.size * 2);
+  const denom = Math.max(1, wanted.size * 2);
+  const score = (demonstratedHits * 2 + claimedHits) / denom;
   return { score, demonstratedHits, claimedHits };
 }
 
@@ -49,10 +55,10 @@ function assessmentScore(packet) {
 
 /** Multi-signal shortlist; does not hard-exclude on career path or missing skill tags. */
 export function scoreForShortlist(brief, row, packet) {
-  const wanted = new Set((brief.skills || []).map(normalizeSkill));
-  const claimed = new Set((packet?.claimed?.skills || row.skills || []).map(normalizeSkill));
-  const demonstrated = new Set((packet?.demonstrated?.skills || row.practice_skills || []).map(normalizeSkill));
-  const skills = skillOverlapScore(wanted, claimed, demonstrated);
+  const wantedList = (brief.skills || []).map(normalizeSkill);
+  const claimedList = (packet?.claimed?.skills || row.skills || []).map(normalizeSkill);
+  const demonstratedList = (packet?.demonstrated?.skills || row.practice_skills || []).map(normalizeSkill);
+  const skills = skillOverlapScore(wantedList, claimedList, demonstratedList);
   const path = pathAffinity(brief.career_path, row.career_path || packet?.identity?.careerPath);
   const practice = Math.min(1, Number(packet?.demonstrated?.completionCount ?? row.completions ?? 0) / 8);
   const placement = row.placement_score == null ? null : Math.min(1, Number(row.placement_score) / 100);
@@ -61,13 +67,15 @@ export function scoreForShortlist(brief, row, packet) {
   const milestones = Math.min(1, Number(packet?.demonstrated?.milestonesAccepted ?? 0) / 5);
 
   const placementComponent = assessment ?? placement ?? 0.25;
+  const embeddingSim = packet ? embeddingSimilarityForMatch(brief, packet) : 0;
   const total = (
-    skills.score * 0.32 +
+    skills.score * 0.28 +
     path * 0.12 +
     practice * 0.18 +
     placementComponent * 0.2 +
     delivery * 0.12 +
-    milestones * 0.06
+    milestones * 0.06 +
+    embeddingSim * 0.04
   );
 
   return {
@@ -81,6 +89,7 @@ export function scoreForShortlist(brief, row, packet) {
       assessments: assessment == null ? null : Math.round(assessment * 100),
       deliveryHistory: Math.round(delivery * 100),
       milestones: Math.round(milestones * 100),
+      embeddingFit: Math.round(embeddingSim * 100),
     },
   };
 }
@@ -98,7 +107,6 @@ export function shortlistCandidates(brief, rows, dossiersById, limit = 20) {
   return { candidates: top, legacyAlgorithmTopIncluded: inShortlist, poolSize: rows.length };
 }
 
-/** Hook for future embedding retrieval — same interface as shortlist pre-step. */
 export function embeddingShortlistPlaceholder() {
-  return { ready: false, reason: 'Embedding tables exist but retrieval is not enabled in v1.' };
+  return embeddingStatus();
 }
