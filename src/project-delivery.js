@@ -5,11 +5,12 @@ import { z } from 'zod';
 import { transaction } from './db.js';
 import { fail, validate, validId } from './errors.js';
 import { detectType } from './profiles.js';
+import { notifyProjectActivity } from './workflow-data.js';
 
 const deliveryStatuses = ['accepted', 'selected', 'hired'];
 const assignmentSelect = `
   SELECT m.*, CASE WHEN m.status='invited' AND m.expires_at<=NOW() THEN 'expired' ELSE m.status END AS status,
-    p.title,p.project_type,p.delivery_mode,p.status AS project_status,p.deadline::text AS deadline,
+    p.title,p.company_user_id,p.project_type,p.delivery_mode,p.status AS project_status,p.deadline::text AS deadline,
     (NOW() AT TIME ZONE 'Asia/Amman')::date>p.deadline AS is_late,c.company_name
   FROM project_matches m JOIN company_projects p ON p.id=m.project_id JOIN company_profiles c ON c.user_id=p.company_user_id
 `;
@@ -119,7 +120,7 @@ export async function readCompanyDelivery(client, project) {
     FROM project_submission_versions WHERE submission_id=ANY($1::uuid[]) ORDER BY submission_id,version DESC`, [submissionIds]);
   const versionIds = versions.map(row => row.id);
   const { rows: files } = await client.query(`SELECT ${fileFields} FROM project_evidence_files
-    WHERE submission_version_id=ANY($1::uuid[]) ORDER BY original_name,id`, [versionIds]);
+    WHERE submission_version_id=ANY($1::uuid[]) AND mime_type<>'application/zip' ORDER BY original_name,id`, [versionIds]);
   return { project, milestones, assignments, submissions, versions, progress, evaluations, files };
 }
 
@@ -140,6 +141,8 @@ export function createDeliveryRouter(pool) {
         const { rowCount } = await client.query(`UPDATE project_matches SET status=$2,responded_at=NOW()
           WHERE id=$1 AND (expires_at IS NULL OR expires_at>clock_timestamp())`, [item.id, status]);
         if (!rowCount) fail(409, 'This invitation has expired.');
+        await notifyProjectActivity(client,{user:item.company_user_id,company:item.company_user_id,key:'project-reply:'+item.id,
+          message:'Invitation '+status+' for '+item.title+'.',href:'/company/projects/'+item.project_id+'/progress'},['Admin','Evaluator']);
       });
       res.json({ ok: true, status });
     };
@@ -182,6 +185,8 @@ export function createDeliveryRouter(pool) {
       await client.query(`UPDATE project_evidence_files SET submission_version_id=$3
         WHERE match_id=$1 AND milestone_id=$2 AND submission_version_id IS NULL`, [item.id, milestoneId, version.id]);
       await client.query('UPDATE project_phase_progress SET summary=$3,revision=revision+1 WHERE match_id=$1 AND milestone_id=$2', [item.id, milestoneId, summary]);
+      await notifyProjectActivity(client,{user:item.company_user_id,company:item.company_user_id,key:'submission:'+version.id,
+        message:'New submission for '+item.title+'.',href:'/company/projects/'+item.project_id+'/submissions'},['Admin','Evaluator']);
       return version;
     });
     res.json({ ok: true, version });
@@ -189,10 +194,13 @@ export function createDeliveryRouter(pool) {
 
   router.post('/:id/phases/:milestoneId/files', uploadLimit, upload.single('file'), async (req, res) => {
     const file = req.file;
-    const mime = file?.size ? detectType(file.buffer) : null;
-    if (!mime || mime !== file.mimetype) fail(400, 'Choose a valid PDF, PNG or JPEG evidence file.');
+    const zip = file?.size >= 22 && file.buffer.readUInt32LE(0) === 0x04034b50 && /\.zip$/i.test(file.originalname)
+      && ['application/zip','application/x-zip-compressed','application/octet-stream'].includes(file.mimetype);
+    const mime = zip ? 'application/zip' : file?.size ? detectType(file.buffer) : null;
+    if (!mime || (!zip && mime !== file.mimetype)) fail(400,'Choose a valid PDF, PNG, JPEG, or source ZIP file.');
     const saved = await transaction(pool, async client => {
       const { item, milestoneId } = await writablePhase(client, req);
+      if (zip && item.project_type !== 'paid') fail(400,'Private source ZIPs are available for paid projects.');
       const { rows: [quota] } = await client.query(`SELECT count(*)::int AS files,COALESCE(sum(byte_size),0)::int AS bytes
         FROM project_evidence_files WHERE match_id=$1 AND milestone_id=$2`, [item.id, milestoneId]);
       if (quota.files >= 20 || quota.bytes + file.size > 52428800) fail(400, 'The milestone evidence limit is 20 files and 50 MB, including submitted versions.');
@@ -237,5 +245,5 @@ async function sendProjectFile(client, res, fileId, scope, ownerId, { inline = f
 
 export async function sendCompanyProjectEvidence(client, res, projectId, fileId, options = {}) {
   await sendProjectFile(client, res, fileId,
-    "m.project_id=$2 AND m.status IN ('accepted','selected','hired') AND f.submission_version_id IS NOT NULL", projectId, options);
+    "m.project_id=$2 AND m.status IN ('accepted','selected','hired') AND f.submission_version_id IS NOT NULL AND f.mime_type<>'application/zip'", projectId, options);
 }

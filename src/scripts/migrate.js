@@ -22,7 +22,10 @@ try {
   await pool.query(await readFile(new URL('../../database/013_cv_extraction_status.sql', import.meta.url), 'utf8'));
   await pool.query(await readFile(new URL('../../database/014_match_run_audit.sql', import.meta.url), 'utf8'));
   await pool.query(await readFile(new URL('../../database/015_profile_suggestions.sql', import.meta.url), 'utf8'));
-  console.log("Learning and company-project schemas are ready.");
+  await pool.query(await readFile(new URL('../../database/016_release_workflows.sql', import.meta.url), 'utf8'));
+  await pool.query(await readFile(new URL('../../database/017_private_source_archives.sql', import.meta.url), 'utf8'));
+  await pool.query(await readFile(new URL('../../database/018_assessment_followups.sql', import.meta.url), 'utf8'));
+  console.log("WeConnect schemas are ready.");
 } catch (error) {
   console.error("Schema setup failed:", error.code || error.message);
   console.error("Create PostgreSQL first and set DATABASE_URL in backend/.env, or run backend/database/weconnect_weeks_1_4.sql in pgAdmin.");

@@ -14,8 +14,12 @@ import { createCompanyTalentRouter } from './company-talent.js';
 import { createAdminOperationsRouter } from './admin-operations.js';
 import { createProfileSuggestionsRouter } from './profile-suggestions.js';
 import { createAdminPerformanceRouter, createDeveloperPerformanceRouter } from './project-performance.js';
+import { createHiringRouter } from './hiring.js';
+import { createFinanceRouter } from './finance.js';
+import { createDisputesRouter, createReleaseAdminRouter } from './release-admin.js';
+import { createContactRouter, createWorkflowInbox } from './workflow-notifications.js';
 
-export function createApp({ pool, config, logger = console, sendMail = createMailer(config) }) {
+export function createApp({ pool, config, logger = console, sendMail = createMailer(config), workflowAi }) {
   const app = express();
   app.disable("x-powered-by");
   app.use(helmet({ contentSecurityPolicy: { directives: { "upgrade-insecure-requests": config.production ? [] : null } }, strictTransportSecurity: config.production }));
@@ -52,13 +56,21 @@ export function createApp({ pool, config, logger = console, sendMail = createMai
   app.use('/api/growth', createGrowthRouter(pool, config));
   app.use('/api/admin/growth', createGrowthAdminRouter(pool));
   app.use('/api/growth-files', rateLimit({ windowMs: 15 * 60 * 1000, limit: 100, standardHeaders: 'draft-8', legacyHeaders: false }), createGrowthFileRouter(pool));
-  app.use('/api/company/projects', createCompanyProjectRouter(pool));
+  app.use('/api/company/projects', createCompanyProjectRouter(pool, workflowAi));
   app.use('/api/company/talent', createCompanyTalentRouter(pool));
   app.use('/api/admin/operations', createAdminOperationsRouter(pool));
   app.use('/api/profile/suggestions', createProfileSuggestionsRouter(pool));
   app.use('/api/engagements', createEngagementRouter(pool));
   app.use('/api/developer/performance', createDeveloperPerformanceRouter(pool));
   app.use('/api/admin/performance', createAdminPerformanceRouter(pool));
+  app.use('/api/inbox', createWorkflowInbox(pool));
+  app.use('/api/contact', createContactRouter(pool));
+  app.use('/api/admin/release', createReleaseAdminRouter(pool));
+  for (const role of ['company','developer','admin']) {
+    app.use('/api/'+role+'/hiring', createHiringRouter(pool,role,workflowAi));
+    app.use('/api/'+role+'/finance', createFinanceRouter(pool,role));
+    app.use('/api/'+role+'/disputes', createDisputesRouter(pool,role));
+  }
 
   // A server-side permission boundary for each portal; future APIs use these same middleware.
   for (const role of ["developer", "company", "admin"]) {
