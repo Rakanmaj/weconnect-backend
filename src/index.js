@@ -5,10 +5,14 @@ import express from "express";
 import { createApp } from "./app.js";
 import { getConfig } from "./config.js";
 import { createPool } from "./db.js";
+import { createMailer } from "./mail.js";
+import { sendPendingWorkflowMail } from "./workflow-notifications.js";
 
 const config = getConfig();
 const pool = createPool(config.databaseUrl);
-const app = createApp({ pool, config });
+const sendMail = createMailer(config);
+const app = createApp({ pool, config, sendMail });
+let mailWorker;
 const serveFrontend = process.argv.includes("--serve");
 const port = Number(process.env.PORT || (serveFrontend ? 3000 : config.apiPort));
 
@@ -24,6 +28,12 @@ if (serveFrontend) {
 
 const server = app.listen(port, "127.0.0.1", () => {
   console.log(`WeConnect ${serveFrontend ? "app" : "API"}: http://localhost:${port}`);
+  mailWorker = setInterval(() => {
+    sendPendingWorkflowMail(pool,sendMail).catch(error => {
+      if (error.code !== "42P01") console.error("Workflow mail:",error.code || error.name);
+    });
+  }, 15000);
+  mailWorker.unref();
   if (!config.databaseUrl) console.log("Set DATABASE_URL in backend/.env after creating PostgreSQL and running backend/database/weconnect_weeks_1_4.sql.");
 });
 server.on("error", error => {
@@ -31,5 +41,8 @@ server.on("error", error => {
   process.exitCode = 1;
 });
 for (const signal of ["SIGINT", "SIGTERM"]) {
-  process.on(signal, () => server.close(async () => { await pool.end(); process.exit(0); }));
+  process.on(signal, () => {
+    clearInterval(mailWorker);
+    server.close(async () => { await pool.end(); process.exit(0); });
+  });
 }

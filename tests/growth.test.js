@@ -12,6 +12,9 @@ const origin='http://localhost:3000',password='TestGrowth2026!';
 const config={webOrigins:[origin],secureCookies:false,sessionDays:7,authLimit:1000,production:false};
 let fixture,app,admin,dev,other,company,devId,assessment,attemptId;
 let providerMode='valid';
+let adaptiveMode='';
+let generatedFollowups=0;
+let gradedFollowups=0;
 const originalFetch=globalThis.fetch, originalModelKey=process.env.GROQ_API_KEY;
 const write=(agent,method,path,body={})=>agent[method]('/api'+path).set('Origin',origin).send(body);
 const data=email=>({role:'developer',email,password,confirmPassword:password,firstName:'Growth',lastName:'Tester',preferredRole:'Full-Stack Developer',location:'Amman',github:''});
@@ -46,7 +49,24 @@ before(async()=>{
     assert.equal(url,'https://api.groq.com/openai/v1/chat/completions');
     if(providerMode==='outage')throw new Error('Simulated provider outage');
     const payload=JSON.parse(JSON.parse(options.body).messages[1].content);
-    const result={score:providerMode==='zero'?0:100,feedback:'Automatically scored the saved answers.',questions:payload.map(question=>({id:question.id,percent:providerMode==='zero'?0:100,note:'Test provider applied the question rubric.'}))};
+    let result;
+    if (payload[0]?.source !== undefined) {
+      generatedFollowups++;
+      if (adaptiveMode==='generation-outage') throw new Error('Simulated question-generation outage');
+      assert.ok(payload.every(topic=>topic.answer && !topic.rubric && !topic.correctAnswer));
+      const item={source:adaptiveMode==='invalid'?99:0,
+        prompt:'Explain how to enforce ownership before updating an existing record. Give a brief example.',
+        rubric:'Check the session owner against the existing record and reject a mismatch.'};
+      result=adaptiveMode==='singleton'?item:{items:adaptiveMode?[item]:[]};
+    } else {
+      const isFollowup=payload.some(question=>question.id.startsWith('followup-'));
+      if(isFollowup){
+        gradedFollowups++;
+        if(adaptiveMode==='grading-outage')throw new Error('Simulated follow-up grading outage');
+      }
+      const percent=providerMode==='zero'?0:adaptiveMode&&!isFollowup?60:100;
+      result={score:percent,feedback:'Automatically scored the saved answers.',questions:payload.map(question=>({id:question.id,percent,note:'Test provider applied the question rubric.'}))};
+    }
     return {ok:true,json:async()=>({choices:[{message:{content:JSON.stringify(result)}}]})};
   };
   fixture=await testDatabase();await fixture.db.exec(await readFile(new URL('../database/003_developer_growth.sql',import.meta.url),'utf8'));await fixture.db.exec(growthCatalogSql());await fixture.db.exec(refreshChallengeLessonsSql());await fixture.db.exec(refreshAssessmentCatalogSql());
@@ -54,6 +74,7 @@ before(async()=>{
   await fixture.db.exec(await readFile(new URL('../database/006_exam_bank.sql',import.meta.url),'utf8'));
   await fixture.db.exec(await readFile(new URL('../database/007_milestone_coaching.sql',import.meta.url),'utf8'));
   await fixture.db.exec(await readFile(new URL('../database/009_question_results.sql',import.meta.url),'utf8'));
+  await fixture.db.exec(await readFile(new URL('../database/018_assessment_followups.sql',import.meta.url),'utf8'));
   app=createApp({pool:fixture.pool,config,logger:{error(){}}});
   admin=request.agent(app);dev=request.agent(app);other=request.agent(app);company=request.agent(app);
   await fixture.pool.query("INSERT INTO users(role,email,password_hash,first_name) VALUES('admin','reviewer@example.com',$1,'Reviewer')",[await hashPassword(password)]);
@@ -182,6 +203,116 @@ test('expired exams preserve answers during an outage and automatically grade on
   const recovered=(await dev.get(`/api/growth/attempts/${a.id}`).expect(200)).body.attempt;
   assert.equal(recovered.status,'passed');assert.equal(recovered.expired,true);assert.equal(recovered.score,100);assertStudentSafe(recovered);
 });
+
+async function startAdaptiveExam() {
+  const item=await createActivity({questions:[{
+    id:'explain',type:'written',prompt:'Explain session ownership.',points:100,
+    rubric:'Compare the session owner to the record owner and reject mismatches.',tests:[],
+  }]});
+  const {attempt}=(await write(dev,'post',`/growth/activities/${item.id}/start`).expect(200)).body;
+  const path=`/growth/attempts/${attempt.id}`;
+  await write(dev,'put',path+'/answers',{revision:0,answers:[{questionId:'explain',answer:'Check that the user is signed in before saving the record.'}]}).expect(200);
+  return {attempt,path};
+}
+
+test('adaptive responses persist, recover missed marks automatically and never enter the review queue',async()=>{
+  adaptiveMode='singleton';
+  try {
+    const {attempt,path}=await startAdaptiveExam();
+    const before=generatedFollowups;
+    const response=await Promise.all([write(dev,'post',path+'/submit').expect(200),write(dev,'post',path+'/submit').expect(200)]);
+    const opened=response[0].body.attempt;
+    assertStudentSafe(opened);
+    assert.equal(opened.followup.state,'answering');
+    assert.equal(opened.deadline_at,attempt.deadline_at);
+    assert.equal(opened.score,null);
+    assert.equal(opened.questions.length,1);
+    assert.equal(generatedFollowups,before+1);
+    assert.deepEqual(response[1].body.attempt.questions,opened.questions);
+    const read=(await dev.get('/api'+path).expect(200)).body.attempt;
+    assert.deepEqual(read.questions,opened.questions);
+    await write(other,'post',path+'/follow-up/submit').expect(404);
+    await write(dev,'put',path+'/answers',{revision:opened.answer_revision,answers:[{questionId:'explain',answer:'Changed the original answer.'}]}).expect(400);
+    await write(dev,'put',path+'/answers',{revision:opened.answer_revision,answers:[{
+      questionId:opened.questions[0].id,answer:'Compare the authenticated owner to the stored owner and reject a mismatch.',
+    }]}).expect(200);
+    const result=(await write(dev,'post',path+'/follow-up/submit').expect(200)).body.attempt;
+    assertStudentSafe(result);
+    assert.equal(result.status,'passed');
+    assert.equal(result.score,80);
+    assert.deepEqual(result.followup,{state:'scored',originalScore:60,recovered:20});
+    assert.equal(result.question_results.length,2);
+    const retry=(await write(dev,'post',path+'/follow-up/submit').expect(200)).body.attempt;
+    assert.equal(retry.score,80);
+    assert.equal((await fixture.pool.query('SELECT count(*)::int AS n FROM growth_completions WHERE attempt_id=$1',[attempt.id])).rows[0].n,1);
+    assert.ok(!(await admin.get('/api/admin/growth/reviews').expect(200)).body.items.some(item=>item.id===attempt.id));
+  } finally { adaptiveMode=''; }
+});
+
+test('generation failure preserves automatic original scoring and a grading outage locks follow-up answers for retry',async()=>{
+  try {
+    for (const mode of ['generation-outage','invalid']) {
+      adaptiveMode=mode;
+      const {attempt,path}=await startAdaptiveExam();
+      const result=(await write(dev,'post',path+'/submit').expect(200)).body.attempt;
+      assert.equal(result.followup.state,'unavailable');
+      assert.equal(result.score,60);
+      assert.equal(result.status,'failed');
+      assert.ok(!(await admin.get('/api/admin/growth/reviews').expect(200)).body.items.some(item=>item.id===attempt.id));
+    }
+    adaptiveMode='grading-outage';
+    const {attempt,path}=await startAdaptiveExam();
+    const current=(await write(dev,'post',path+'/submit').expect(200)).body.attempt;
+    const questionId=current.questions[0].id;
+    const answer='Derive the developer from the active session. Compare before writing.';
+    await write(dev,'put',path+'/answers',{revision:current.answer_revision,answers:[{questionId,answer}]}).expect(200);
+    await write(dev,'post',path+'/follow-up/submit').expect(503);
+    const {rows:[stored]}=await fixture.pool.query('SELECT answer_revision,assessment_followup,score,status FROM growth_attempts WHERE id=$1',[attempt.id]);
+    assert.equal(stored.assessment_followup.state,'submitted');
+    assert.equal(stored.score,null);
+    assert.equal(stored.status,'active');
+    await write(dev,'put',path+'/answers',{revision:stored.answer_revision,answers:[{questionId,answer:'Changed after submission'}]}).expect(409);
+    assert.ok(!(await admin.get('/api/admin/growth/reviews').expect(200)).body.items.some(item=>item.id===attempt.id));
+    adaptiveMode='valid';
+    const recovered=(await dev.get('/api'+path).expect(200)).body.attempt;
+    assert.equal(recovered.score,80);
+    assert.equal(recovered.answers.find(item=>item.question_id===questionId).answer,answer);
+  } finally { adaptiveMode=''; }
+});
+
+test('the existing exam deadline and integrity warnings also apply during adaptive follow-up',async()=>{
+  adaptiveMode='valid';
+  try {
+    const expired=await startAdaptiveExam();
+    await write(dev,'post',expired.path+'/submit').expect(200);
+    await fixture.pool.query("UPDATE growth_attempts SET deadline_at=NOW()-INTERVAL '1 second' WHERE id=$1",[expired.attempt.id]);
+    const timeResult=(await dev.get('/api'+expired.path).expect(200)).body.attempt;
+    assert.equal(timeResult.score,60);
+    assert.equal(timeResult.expired,true);
+    assert.equal(timeResult.followup.recovered,0);
+
+    const integrity=await startAdaptiveExam();
+    const followup=(await write(dev,'post',integrity.path+'/submit').expect(200)).body.attempt;
+    await write(dev,'put',integrity.path+'/answers',{revision:followup.answer_revision,
+      answers:[{questionId:followup.questions[0].id,answer:'Require the existing record to belong to the session.'}]}).expect(200);
+    const before=gradedFollowups;
+    for(const kind of ['copy','context-menu','print-shortcut']){
+      await write(dev,'post',integrity.path+'/security-event',{eventId:crypto.randomUUID(),kind}).expect(200);
+    }
+    const stopped=(await write(dev,'post',integrity.path+'/follow-up/submit').expect(200)).body.attempt;
+    assert.equal(stopped.status,'pending-review');
+    assert.equal(stopped.score,null);
+    assert.equal(gradedFollowups,before);
+    assert.ok((await admin.get('/api/admin/growth/reviews').expect(200)).body.items.some(item=>item.id===integrity.attempt.id));
+    const reviewed=(await write(admin,'post',`/admin/growth/reviews/${integrity.attempt.id}`,{
+      securityDecision:'allow-grading',feedback:'Reviewed the recorded activity and saved answers.',
+      grades:[{questionId:'explain',points:60},{questionId:followup.questions[0].id,points:10}],
+    }).expect(200)).body.attempt;
+    assert.equal(reviewed.score,80);
+    assert.equal(reviewed.status,'passed');
+  } finally { adaptiveMode=''; }
+});
+
 test('manual grading validates points and publishes immutable results without duplicate credit',async()=>{
   const content=await createActivity({questions:[
     {id:'deduplicate',type:'code',prompt:'Remove duplicates from the array.',points:30,options:[],correctAnswer:'',starterCode:'',rubric:'Correctness and validation.',tests:[]},

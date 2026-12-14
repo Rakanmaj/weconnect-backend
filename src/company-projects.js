@@ -9,7 +9,8 @@ import { computeProjectMatches } from './matching/run-match.js';
 import { insertProjectMatchRun } from './matching/persist-run.js';
 import { loadLastMatchRun } from './matching/last-run.js';
 import { normalizeProjectMatchRow } from './matching/api/normalize-match.js';
-import { groqJson } from './ai/groq.js';
+import { analyzeProjectBrief, companyAiLimit, projectAnalysisInput } from './ai/company-workflows.js';
+import { notifyProjectActivity } from './workflow-data.js';
 import { createDeliveryRouter, loadEngagements, readCompanyDelivery, registerPhaseFeedback, sendCompanyProjectEvidence } from './project-delivery.js';
 import { registerProjectEvaluations } from './project-performance.js';
 
@@ -35,27 +36,6 @@ const createSchema = z.object({
 
 function splitList(value) {
   return [...new Set(String(value || '').split(/[,/\n]/).map(item => item.trim()).filter(Boolean))].slice(0, 12);
-}
-
-async function polishBrief(brief) {
-  if (!process.env.GROQ_API_KEY) return brief;
-  try {
-    const result = await groqJson({
-      temperature: 0,
-      messages: [
-        { role: 'system', content: 'Turn a company project form into a short brief. Return JSON {"summary":"","skills":[""],"milestones":["","",""]}. Keep the company\'s meaning. Do not invent a budget.' },
-        { role: 'user', content: brief.context_text },
-      ],
-    });
-    return {
-      ...brief,
-      summary: String(result.summary || brief.summary).slice(0, 5000),
-      skills: Array.isArray(result.skills) && result.skills.length ? result.skills.map(skill => String(skill).slice(0, 80)).slice(0, 12) : brief.skills,
-      milestones: Array.isArray(result.milestones) && result.milestones.length ? result.milestones.map(item => String(item).slice(0, 180)).slice(0, 6) : brief.milestones,
-    };
-  } catch {
-    return brief;
-  }
 }
 
 async function loadProject(client, companyId, projectId, lock = false) {
@@ -97,8 +77,7 @@ async function saveBrief(client, projectId, data, brief) {
 
 function formBrief(data) {
   const milestones = data.functional.split(/\r?\n/).map(line => line.trim()).filter(Boolean).slice(0, 20);
-  return { summary: data.description, skills: splitList(data.skills), milestones,
-    context_text: [data.title, data.description, data.functional, data.technologies].filter(Boolean).join('\n') };
+  return { summary: data.description, skills: splitList(data.skills), milestones };
 }
 
 async function projectView(client, project) {
@@ -124,7 +103,7 @@ async function projectView(client, project) {
   };
 }
 
-export function createCompanyProjectRouter(pool) {
+export function createCompanyProjectRouter(pool, workflowAi = {}) {
   const router = Router();
   router.use(authenticationRequired(pool), roleRequired('company'));
 
@@ -140,13 +119,19 @@ export function createCompanyProjectRouter(pool) {
     res.json({ items: rows });
   });
 
+  router.post('/analyze-brief', requireCompanyPermission('projects:manage'), companyAiLimit(workflowAi.limit), async (req, res) => {
+    if (req.user.verificationStatus !== 'verified') fail(403, 'Verify your company before using AI brief analysis.');
+    const brief = validate(projectAnalysisInput, req.body);
+    res.json(await analyzeProjectBrief(brief, workflowAi.model));
+  });
+
   router.post('/', requireCompanyPermission('projects:manage'), async (req, res) => {
     const data = validate(createSchema, req.body);
     if (!data.draft) {
       requireVerifiedCompany(req);
       validatePublication({ summary: data.description, career_path: data.careerPath, skills: splitList(data.skills), functional_requirements: data.functional });
     }
-    const brief = data.draft ? formBrief(data) : await polishBrief(formBrief(data));
+    const brief = formBrief(data);
     const created = await transaction(pool, async client => {
       const { rows } = await client.query(`INSERT INTO company_projects(company_user_id,title,project_type,delivery_mode,status,created_by,deadline,duration_weeks,weekly_hours,published_at)
         VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,CASE WHEN $5='ready' THEN NOW() END) RETURNING *,deadline::text AS deadline`,
@@ -290,14 +275,17 @@ export function createCompanyProjectRouter(pool) {
     const view = await transaction(pool, async client => {
       const project = await loadProject(client, req.user.companyAccess.companyId, req.params.id, true);
       if (!['matched', 'active'].includes(project.status)) fail(409, 'Generate matches before sending invitations.');
-      const { rows } = await client.query(`SELECT m.id,m.status FROM project_matches m
+      const { rows } = await client.query(`SELECT m.id,m.status,m.developer_id FROM project_matches m
         JOIN users u ON u.id=m.developer_id AND u.account_status='active'
         JOIN account_verifications v ON v.user_id=m.developer_id AND v.status='verified'
         WHERE m.project_id=$1 AND (cardinality($2::uuid[])=0 OR m.id=ANY($2::uuid[]))`, [project.id, ids]);
       if (ids.length && rows.length !== new Set(ids).size) fail(404, 'A selected match is unavailable for this project.');
-      const proposed = rows.filter(row => row.status === 'proposed').map(row => row.id);
+      const proposed = rows.filter(row => row.status === 'proposed');
       if (!proposed.length) return projectView(client, project);
-      await client.query("UPDATE project_matches SET status='invited',invited_at=NOW(),expires_at=NOW()+INTERVAL '7 days' WHERE id=ANY($1::uuid[])", [proposed]);
+      await client.query("UPDATE project_matches SET status='invited',invited_at=NOW(),expires_at=NOW()+INTERVAL '7 days' WHERE id=ANY($1::uuid[])", [proposed.map(row=>row.id)]);
+      for (const row of proposed) await notifyProjectActivity(client,{
+        user:row.developer_id,key:'project-invited:'+row.id,message:'Project invitation for '+project.title+'.',href:'/developer/projects',
+      });
       await client.query("UPDATE company_projects SET status='active' WHERE id=$1", [project.id]);
       return projectView(client, { ...project, status: 'active' });
     });
@@ -342,6 +330,8 @@ export function createCompanyProjectRouter(pool) {
   registerProjectEvaluations(router, pool, loadProject);
 
   router.post('/:id/hires', requireCompanyPermission('hiring:manage'), async (req, res) => {
+    const {rows:[schema]}=await pool.query("SELECT to_regclass('public.hiring_offers') IS NOT NULL AS available");
+    if (schema.available) fail(409, 'Record hires from the accepted offer in Hiring.');
     const data = validate(z.object({ developerId: z.string().uuid(), salary: z.number().min(0).max(10000000) }), req.body);
     const view = await transaction(pool, async client => {
       const project = await loadProject(client, req.user.companyAccess.companyId, req.params.id);

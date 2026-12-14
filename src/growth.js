@@ -10,6 +10,7 @@ import { checkJavaScript, runJavaScript, objectiveGrade, overallLevel } from './
 import { applyPaper, choosePaper, choosePlacementPaper, coachFromHistory, gradeMilestone, maybePersonalizeCoach, PAPER_SIZE, recentConceptHistory, rememberConcept } from './milestones.js';
 import { lessonBySlug } from './growth-lessons.js';
 import { hasSubmittedPlacement, placementPrepPayload, remediationStatus } from './placement-remediation.js';
+import { combineFollowupScore, generateAssessmentFollowup, selectFollowupTopics } from './ai/assessment-followup.js';
 
 const paths = ['Frontend Developer', 'Backend Developer', 'Full-Stack Developer'];
 const question = z.object({ id: z.string().regex(/^[a-zA-Z0-9_-]{1,80}$/), type: z.enum(['mcq','code','written']),
@@ -120,18 +121,45 @@ async function credit(client, attempt, score, feedback, actorId = null, question
 }
 async function submit(client, attempt, forceReview = false) {
   if (attempt.status !== 'active') return attempt;
+  const followup = attempt.assessment_followup;
+  const deadline = attempt.deadline_at ? new Date(attempt.deadline_at).getTime() : null;
+  if (!forceReview && followup?.state === 'answering' && deadline > Date.now()) return attempt;
   const answers = await answersFor(client,attempt.id);
   const answerMap = Object.fromEntries(answers.map(a=>[a.question_id,a.answer]));
   if ((attempt.kind === 'challenge' || attempt.kind === 'assessment') && !forceReview) {
-    const graded = await gradeMilestone(attempt.questions, answerMap);
+    const graded = followup?.base ?? await gradeMilestone(attempt.questions, answerMap);
+    const topics = attempt.kind === 'assessment' && !followup && deadline - Date.now() >= 90000
+      ? selectFollowupTopics(attempt.questions, answerMap, graded) : [];
+    if (topics.length) {
+      const questions = await generateAssessmentFollowup(topics);
+      if (questions.length && deadline - Date.now() >= 45000) {
+        await client.query('UPDATE growth_attempts SET assessment_followup=$2,answer_revision=answer_revision+1 WHERE id=$1',
+          [attempt.id, { state: 'answering', questions, base: graded }]);
+        return attempt;
+      }
+      await client.query('UPDATE growth_attempts SET assessment_followup=$2 WHERE id=$1',
+        [attempt.id, { state: questions.length ? 'time-ended' : 'unavailable' }]);
+    }
+    let score = graded.score;
+    let questionResults = graded.questionResults;
+    let followupFeedback = '';
+    if (followup?.questions?.length) {
+      const followupGrade = await gradeMilestone(followup.questions, answerMap);
+      const combined = combineFollowupScore(graded.questionResults, followup.questions, followupGrade.questionResults);
+      score = combined.score;
+      questionResults = [...questionResults, ...followupGrade.questionResults];
+      followupFeedback = ` Follow-up answers recovered ${combined.recovered} percentage points.`;
+      await client.query('UPDATE growth_attempts SET assessment_followup=$2 WHERE id=$1',
+        [attempt.id, { ...followup, state: 'scored', originalScore: graded.score, recovered: combined.recovered }]);
+    }
     const feedback = graded.source === 'model'
       ? graded.feedback
       : attempt.kind === 'assessment'
         ? `You scored ${graded.score}%. ${attempt.pass_score}% passes this placement assessment.`
         : graded.feedback;
-    const expired = Boolean(attempt.deadline_at && new Date(attempt.deadline_at).getTime() <= Date.now());
-    await client.query('UPDATE growth_attempts SET status=$2,submitted_at=NOW(),expired=$3,objective_score=$4 WHERE id=$1', [attempt.id,'failed',expired,graded.score]);
-    const credited = await credit(client, { ...attempt, expired }, graded.score, feedback, null, graded.questionResults);
+    const expired = Boolean(deadline && deadline <= (followup?.submittedAt ? Date.parse(followup.submittedAt) : Date.now()));
+    await client.query("UPDATE growth_attempts SET submitted_at=NOW(),expired=$2,objective_score=$3 WHERE id=$1", [attempt.id, expired, graded.score]);
+    const credited = await credit(client, { ...attempt, expired }, score, feedback + followupFeedback, null, questionResults);
     if (attempt.kind === 'challenge') await rememberConcept(client, { ...attempt, feedback }, answerMap, graded.score);
     return credited;
   }
@@ -151,19 +179,32 @@ async function stopExam(client,attempt,reason,actorId){
   return submit(client,attempt,true);
 }
 async function attemptResponse(client, attempt, admin = false) {
-  if (attempt.status === 'active' && attempt.deadline_at && new Date(attempt.deadline_at).getTime() <= Date.now()) attempt = await submit(client,attempt);
+  if (attempt.status === 'active' && (attempt.assessment_followup?.state === 'submitted' ||
+      (attempt.deadline_at && new Date(attempt.deadline_at).getTime() <= Date.now()))) {
+    await submit(client, attempt);
+    attempt = await getAttempt(client, attempt.id, { id: attempt.user_id });
+  }
+  const followup = attempt.assessment_followup;
+  const followupQuestions = followup?.questions || [];
+  const questions = !admin && attempt.status === 'active' && followupQuestions.length
+    ? followupQuestions : [...attempt.questions, ...followupQuestions];
   const answers = await answersFor(client,attempt.id);
   const files = (await client.query('SELECT id,original_name,byte_size,created_at FROM growth_artifacts WHERE attempt_id=$1 ORDER BY created_at',[attempt.id])).rows;
   const project = (await client.query('SELECT repository_url,demo_url,summary FROM growth_project_submissions WHERE attempt_id=$1',[attempt.id])).rows[0] || null;
   const review = (await client.query("SELECT details FROM growth_review_events WHERE attempt_id=$1 AND action='reviewed' ORDER BY created_at DESC LIMIT 1",[attempt.id])).rows[0]?.details || null;
   const codeChecks=(await client.query('SELECT question_id,source_hash,result,created_at FROM growth_code_checks WHERE attempt_id=$1 ORDER BY created_at DESC LIMIT 20',[attempt.id])).rows.map(c=>({...c,matchesSavedAnswer:c.source_hash===createHash('sha256').update(answers.find(a=>a.question_id===c.question_id)?.answer||'').digest('hex')}));
   const securityEvents=(await client.query('SELECT kind,counted,details,created_at FROM growth_security_events WHERE attempt_id=$1 ORDER BY created_at DESC LIMIT 100',[attempt.id])).rows;
-  return { ...(admin?attempt:studentAttempt(attempt)), score:attempt.score===null?null:Number(attempt.score), objective_score:attempt.objective_score===null?null:Number(attempt.objective_score), questions:admin?attempt.questions:publicQuestions(attempt.questions), answers, files, project, review, codeChecks, securityEvents,
+  return { ...(admin?attempt:studentAttempt(attempt)), score:attempt.score===null?null:Number(attempt.score), objective_score:attempt.objective_score===null?null:Number(attempt.objective_score), questions:admin?questions:publicQuestions(questions), answers, files, project, review, codeChecks, securityEvents,
+    followup:followup?{state:followup.state,originalScore:followup.originalScore,recovered:followup.recovered}:null,
     serverNow:new Date().toISOString(), lessonUrl:lessonBySlug(attempt.slug)?.url || '', level:attempt.kind==='assessment' && attempt.score!==null ? overallLevel(Number(attempt.score)) : null };
 }
 function writable(attempt) {
   if (attempt.status!=='active') fail(409,'This submission is already locked.');
   if (attempt.deadline_at && new Date(attempt.deadline_at).getTime()<=Date.now()) fail(409,'Time has ended. Open the result to view your saved submission.');
+  if (attempt.assessment_followup?.state==='submitted') fail(409,'Your follow-up answers are locked for automatic grading.');
+}
+function writableQuestions(attempt) {
+  return attempt.assessment_followup?.questions ?? attempt.questions;
 }
 function effectiveProjectRequirements(data) {
   const req = String(data.requirements ?? '').trim();
@@ -276,11 +317,12 @@ export function createGrowthRouter(pool, config) {
     const attempt=await transaction(pool,async client=>{
       const a=await getAttempt(client,req.params.id,req.user,true);writable(a);
       if(a.answer_revision!==data.revision) fail(409,'A newer save exists. Reload this attempt before editing from this tab.');
-      const ids=new Set(a.questions.map(q=>q.id));
+      const questions=writableQuestions(a);
+      const byId=new Map(questions.map(q=>[q.id,q]));
       if(new Set(data.answers.map(q=>q.questionId)).size!==data.answers.length) fail(400,'Duplicate answer.');
       for(const answer of data.answers) {
-        if(!ids.has(answer.questionId)) fail(400,'Question is not part of this attempt.');
-        const q=a.questions.find(q=>q.id===answer.questionId);
+        const q=byId.get(answer.questionId);
+        if(!q) fail(400,'This question is locked or is not part of the current section.');
         if(q.type==='mcq' && answer.answer!=='' && !q.options.includes(answer.answer)) fail(400,'Choose one of the listed options.');
         await client.query(`INSERT INTO growth_answers(attempt_id,question_id,answer,flagged) VALUES($1,$2,$3,$4)
           ON CONFLICT(attempt_id,question_id) DO UPDATE SET answer=EXCLUDED.answer,flagged=EXCLUDED.flagged,updated_at=NOW()`,[a.id,answer.questionId,answer.answer,answer.flagged]);
@@ -305,6 +347,18 @@ export function createGrowthRouter(pool, config) {
       a=await submit(client,a);return attemptResponse(client,await getAttempt(client,a.id,req.user));
     });res.json({attempt:a});
   });
+  router.post('/attempts/:id/follow-up/submit',async(req,res)=>{
+    await transaction(pool,async client=>{
+      const attempt=await getAttempt(client,req.params.id,req.user,true);
+      const followup=attempt.assessment_followup;
+      if (!followup?.questions?.length) fail(409,'This assessment has no follow-up questions.');
+      if (attempt.status!=='active' || followup.state!=='answering') return;
+      await client.query('UPDATE growth_attempts SET assessment_followup=$2,answer_revision=answer_revision+1 WHERE id=$1',
+        [attempt.id,{...followup,state:'submitted',submittedAt:new Date().toISOString()}]);
+    });
+    const attempt=await transaction(pool,async client=>attemptResponse(client,await getAttempt(client,req.params.id,req.user,true)));
+    res.json({attempt});
+  });
   router.post('/attempts/:id/security-event',async(req,res)=>{
     const data=validate(z.object({eventId:z.string().uuid(),kind:z.enum(['focus-left','capture-shortcut','copy','print-shortcut','context-menu'])}),req.body);
     const result=await transaction(pool,async client=>{
@@ -324,7 +378,7 @@ export function createGrowthRouter(pool, config) {
   router.post('/attempts/:id/check',rateLimit({windowMs:60000,limit:10,standardHeaders:'draft-8',legacyHeaders:false}),async(req,res)=>{
     const data=validate(z.object({questionId:z.string().max(80),source:z.string().min(1).max(30000),execute:z.boolean().default(false)}),req.body);
     const a=await getAttempt(pool,req.params.id,req.user);writable(a);
-    const q=a.questions.find(q=>q.id===data.questionId && q.type==='code');if(!q) fail(400,'Choose a coding question.');
+    const q=writableQuestions(a).find(q=>q.id===data.questionId && q.type==='code');if(!q) fail(400,'Choose a coding question.');
     const syntax=checkJavaScript(data.source);
     const result=data.execute && syntax.valid?await runJavaScript(data.source,q.tests,config):null;
     if(data.execute)await pool.query('INSERT INTO growth_code_checks(attempt_id,question_id,source_hash,result) VALUES($1,$2,$3,$4)',[a.id,q.id,createHash('sha256').update(data.source).digest('hex'),JSON.stringify({syntax,execution:result})]);
@@ -384,7 +438,7 @@ export function createGrowthAdminRouter(pool) {
   router.get('/reviews',async(req,res)=>{
     const status=req.query.active==='true'?"t.status='active' AND t.deadline_at IS NOT NULL":req.query.all==='true'?"t.status<>'active'":"t.status='pending-review'";
     const query=attemptSelect.replace('SELECT t.*,','SELECT u.email AS developer_email,t.*,');
-    res.json({items:(await pool.query(`${query} JOIN users u ON u.id=t.user_id WHERE ${status} ORDER BY t.submitted_at DESC LIMIT 200`)).rows.map(({questions:_q,...a})=>a)});
+    res.json({items:(await pool.query(`${query} JOIN users u ON u.id=t.user_id WHERE ${status} ORDER BY t.submitted_at DESC LIMIT 200`)).rows.map(({questions:_q,assessment_followup:_followup,...a})=>a)});
   });
   router.get('/reviews/:id',async(req,res)=>res.json({attempt:await transaction(pool,async client=>{
     const a=await getAttempt(client,req.params.id,req.user,true);const user=(await client.query('SELECT first_name,last_name,email FROM users WHERE id=$1',[a.user_id])).rows[0];
@@ -401,20 +455,24 @@ export function createGrowthAdminRouter(pool) {
     });res.json({attempt:a});
   });
   router.post('/reviews/:id',async(req,res)=>{
-    const d=validate(z.object({feedback:z.string().trim().min(3).max(5000),score:z.number().min(0).max(100).optional(),securityDecision:z.enum(['confirm-stop','allow-grading']).optional(),grades:z.array(z.object({questionId:z.string().max(80),points:z.number().min(0).max(100)})).max(40).default([])}),req.body);
+    const d=validate(z.object({feedback:z.string().trim().min(3).max(5000),score:z.number().min(0).max(100).optional(),securityDecision:z.enum(['confirm-stop','allow-grading']).optional(),grades:z.array(z.object({questionId:z.string().max(80),points:z.number().min(0).max(100)})).max(42).default([])}),req.body);
     const a=await transaction(pool,async client=>{
       const a=await getAttempt(client,req.params.id,req.user,true);
       if(a.status!=='pending-review') fail(409,'This result is final or has not been submitted. It cannot be regraded.');
       if(a.security_stopped_at&&!d.securityDecision)fail(400,'Review the exam-integrity events and choose an explicit decision.');
-      const answers=await answersFor(client,a.id);const base=objectiveGrade(a.questions,Object.fromEntries(answers.map(q=>[q.question_id,q.answer])));
+      const answers=await answersFor(client,a.id);const answerMap=Object.fromEntries(answers.map(q=>[q.question_id,q.answer]));
+      const followupQuestions=a.assessment_followup?.questions || [];
       let score=d.score;
       if(a.security_stopped_at&&d.securityDecision==='confirm-stop')score=0;
       else if(a.kind!=='project') {
-        const manual=a.questions.filter(q=>q.type!=='mcq');
+        const manual=[...a.questions,...followupQuestions].filter(q=>q.type!=='mcq');
         if(d.grades.length!==manual.length || new Set(d.grades.map(g=>g.questionId)).size!==manual.length)fail(400,'Grade every written and coding question once.');
-        let points=base.earned;
-        for(const g of d.grades){const q=manual.find(q=>q.id===g.questionId);if(!q||g.points>q.points)fail(400,'Question grade exceeds the available points.');points+=g.points;}
-        score=Math.round(points*10000/base.total)/100;
+        const grades=new Map();
+        for(const g of d.grades){const q=manual.find(q=>q.id===g.questionId);if(!q||g.points>q.points)fail(400,'Question grade exceeds the available points.');grades.set(g.questionId,g.points);}
+        const original=a.questions.map(q=>({id:q.id,points:q.points,earned:q.type==='mcq'
+          ? (answerMap[q.id]===q.correctAnswer?q.points:0) : grades.get(q.id)}));
+        const followupResults=followupQuestions.map(q=>({id:q.id,percent:grades.get(q.id)*100/q.points}));
+        score=combineFollowupScore(original,followupQuestions,followupResults).score;
       } else if(score===undefined)fail(400,'Enter the project score.');
       await credit(client,a,score,d.feedback,req.user.id);
       await client.query("INSERT INTO growth_review_events(attempt_id,actor_id,action,details) VALUES($1,$2,'reviewed',$3)",[a.id,req.user.id,JSON.stringify({...d,score})]);

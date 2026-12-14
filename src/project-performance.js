@@ -5,18 +5,9 @@ import { requireCompanyPermission } from './company-access.js';
 import { transaction } from './db.js';
 import { fail, validate, validId } from './errors.js';
 import { overallLevel } from './growth-grading.js';
+import { evaluationRubric,readSettings } from './platform-settings.js';
+import { notifyProjectActivity } from './workflow-data.js';
 
-const rubric = {
-  version: 1,
-  criteria: [
-    { key: 'codeQuality', label: 'Code quality', weight: 20 },
-    { key: 'requirementsUnderstanding', label: 'Requirements understanding', weight: 20 },
-    { key: 'communication', label: 'Communication', weight: 15 },
-    { key: 'deadlineAdherence', label: 'Deadline adherence', weight: 15 },
-    { key: 'problemSolving', label: 'Problem solving', weight: 15 },
-    { key: 'independence', label: 'Independence', weight: 15 },
-  ],
-};
 const reviewSchema = z.object({
   rubricVersion: z.number().int(),
   scores: z.record(z.string(), z.number().int().min(1).max(5)),
@@ -40,22 +31,22 @@ export function progressionScore(placement, challenge, internalProject, evaluati
 export function registerProjectEvaluations(router, pool, loadProject) {
   router.get('/:id/rubric', requireCompanyPermission('evaluations:manage'), async (req, res) => {
     await loadProject(pool, req.user.companyAccess.companyId, req.params.id);
-    res.json({ rubric });
+    res.json({ rubric:evaluationRubric(await readSettings(pool)) });
   });
 
   router.post('/:id/assignments/:assignmentId/evaluation', requireCompanyPermission('evaluations:manage'), async (req, res) => {
     const matchId = req.params.assignmentId;
     if (!validId(matchId)) fail(404, 'Assignment not found.');
     const data = validate(reviewSchema, req.body);
-    if (data.rubricVersion !== rubric.version) fail(409, 'The rubric changed. Reload it before evaluating.');
-    if (Object.keys(data.scores).length !== rubric.criteria.length || !rubric.criteria.every(({ key }) => Object.hasOwn(data.scores, key))) {
-      fail(400, 'Enter a score from 1 to 5 for each rubric criterion.');
-    }
     const evaluation = await transaction(pool, async client => {
       const project = await loadProject(client, req.user.companyAccess.companyId, req.params.id, true);
-      const { rowCount } = await client.query(`SELECT 1 FROM project_matches WHERE id=$1 AND project_id=$2
+      const { rows:[assignment] } = await client.query(`SELECT developer_id FROM project_matches WHERE id=$1 AND project_id=$2
         AND status IN ('accepted','selected','hired')`, [matchId, project.id]);
-      if (!rowCount) fail(404, 'Assignment not found.');
+      const rubric=evaluationRubric(await readSettings(client));
+      if (Object.keys(data.scores).length !== rubric.criteria.length || !rubric.criteria.every(({key})=>Object.hasOwn(data.scores,key))) {
+        fail(400,'Enter a score from 1 to 5 for each rubric criterion.');
+      }
+      if (!assignment) fail(404, 'Assignment not found.');
       const { rows: [previous] } = await client.query(`SELECT match_id,rubric_version,scores,submission_evidence,feedback,score,outcome,
         requirements_accuracy,on_time,published_at FROM project_evaluations WHERE match_id=$1`, [matchId]);
       if (previous) {
@@ -65,6 +56,7 @@ export function registerProjectEvaluations(router, pool, loadProject) {
             evidenceMatches(previous.submission_evidence, data.submissionIds)) return previous;
         fail(409, 'A final evaluation has already been published for this developer.');
       }
+      if (data.rubricVersion !== rubric.version) fail(409, 'The rubric changed. Reload it before evaluating.');
       const { rows: evidence } = await client.query(`SELECT p.id AS milestone_id,s.id AS submission_id,s.status,
         latest.id AS version_id,latest.version,
         CASE WHEN project.deadline IS NOT NULL AND submitted.first_submitted_at IS NOT NULL AND NOT submitted.contains_legacy
@@ -86,6 +78,8 @@ export function registerProjectEvaluations(router, pool, loadProject) {
         RETURNING match_id,rubric_version,scores,feedback,score,requirements_accuracy,on_time,outcome,published_at`,
       [matchId, req.user.id, rubric.version, JSON.stringify(rubric), JSON.stringify(data.scores), data.feedback, JSON.stringify(evidence),
         score, requirementsAccuracy, onTime, data.outcome]);
+      await notifyProjectActivity(client,{user:assignment.developer_id,key:'evaluation:'+matchId,
+        message:'Evaluation published for '+project.title+'.',href:'/developer/projects/'+matchId});
       return saved;
     });
     res.json({ evaluation });
@@ -100,6 +94,7 @@ function evidenceMatches(evidence, ids) {
 
 export async function scorecard(client, developerId) {
   if (!validId(developerId)) fail(404, 'Developer not found.');
+  const settings = await readSettings(client);
   const { rows: [developer] } = await client.query(`SELECT u.id,trim(concat(u.first_name,' ',u.last_name)) AS name,d.career_path,u.account_status,
     coalesce(v.status,'draft') AS verification_status FROM developer_profiles d JOIN users u ON u.id=d.user_id
     LEFT JOIN account_verifications v ON v.user_id=u.id WHERE d.user_id=$1`, [developerId]);
@@ -142,16 +137,18 @@ export async function scorecard(client, developerId) {
   const badgeChecks = {
     accountVerified: developer.verification_status === 'verified',
     assessmentPassed: placementScore !== null,
-    internalProjects: internalProjects.length >= 5,
-    reliability: reliability !== null && reliability >= 90,
-    projectPerformance: projectPerformance !== null && projectPerformance >= 80,
+    internalProjects: internalProjects.length >= settings.badgeInternalProjects,
+    reliability: reliability !== null && reliability >= settings.badgeReliability,
+    projectPerformance: projectPerformance !== null && projectPerformance >= settings.badgeProjectPerformance,
     pathSkills: skills.length > 0 && skills.every(skill => skill.earned > 0),
-    companyEvaluations: evaluations.length >= 2,
+    companyEvaluations: evaluations.length >= settings.badgeCompanyEvaluations,
     goodStanding: developer.account_status === 'active',
   };
   const badgeEligibility = {
     eligible: Object.values(badgeChecks).every(Boolean) && eligibleEvaluations.length > 0,
     checks: badgeChecks,
+    thresholds:{internalProjects:settings.badgeInternalProjects,companyEvaluations:settings.badgeCompanyEvaluations,
+      reliability:settings.badgeReliability,projectPerformance:settings.badgeProjectPerformance},
   };
   return {
     developer,

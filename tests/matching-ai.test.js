@@ -116,6 +116,26 @@ test('rerank falls back to algorithm when provider throws', async () => {
   assert.equal(result.matches.length, 1);
 });
 
+test('rerank retains deterministic reasons when an otherwise valid AI match has no usable explanations', async () => {
+  const row = { id: idA, career_path: brief.career_path, skills: ['React'], completions: 2, weekly_hours: 25 };
+  const provider = {
+    name: 'groq',
+    async rank() {
+      return { candidates: [{ developerId: idA, strengths: [], gaps: [], risks: [], explanations: [] }] };
+    },
+  };
+  const result = await rerankShortlist({
+    brief,
+    shortlistEntries: [{ row, shortlist: { breakdown: {} } }],
+    dossiersById: new Map([[idA, { packet: packetA }]]),
+    strategy: 'hybrid',
+    provider,
+  });
+  assert.equal(result.run.aiSucceeded, true);
+  assert.ok(result.matches[0].reasons.includes('Career path matches ' + brief.career_path + '.'));
+  assert.deepEqual(result.matches[0].candidateEvidence.matching.explanations, []);
+});
+
 test('Groq matching sends structured evidence without private profile or CV text', async (t) => {
   const oldKey = process.env.GROQ_API_KEY;
   process.env.GROQ_API_KEY = 'synthetic-credential';

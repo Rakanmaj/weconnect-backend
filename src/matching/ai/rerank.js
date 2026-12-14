@@ -85,6 +85,7 @@ export async function rerankShortlist({
     return {
       run,
       matches: top.map((row, index) => toMatchRow({
+        brief,
         row: rows.find(r => r.id === row.developerId),
         rank: index + 1,
         rubric: rubricById.get(row.developerId),
@@ -116,6 +117,7 @@ function buildAlgorithmResult(brief, rows, rubricById, shortlistEntries, run) {
     matches: top.map((row, index) => {
       const rubric = rubricById.get(row.id) || computeRubric(brief, {});
       return toMatchRow({
+        brief,
         row,
         rank: index + 1,
         rubric,
@@ -140,10 +142,12 @@ function buildAlgorithmResult(brief, rows, rubricById, shortlistEntries, run) {
   };
 }
 
-function toMatchRow({ row, rank, rubric, validated, shortlistBreakdown, run }) {
+function toMatchRow({ brief, row, rank, rubric, validated, shortlistBreakdown, run }) {
   const total = validated?.totalScore ?? rubric.totalScore ?? row.total ?? 0;
   const reasons = (validated.explanations || []).map(item => item.text);
-  if (!reasons.length && row.reasons) reasons.push(...row.reasons);
+  if (!reasons.length) {
+    reasons.push(...(row.reasons?.length ? row.reasons : rankDevelopers(brief, [row], 1)[0].reasons));
+  }
 
   return {
     developerId: row.id,

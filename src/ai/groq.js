@@ -23,7 +23,7 @@ export function parseModelJson(text) {
   throw new Error('The model did not return JSON.');
 }
 
-export async function groqJson({ messages, model, temperature = 0, fetchImpl = fetch }) {
+export async function groqJson({ messages, model, temperature = 0, fetchImpl = fetch, responseFormat = { type: 'json_object' } }) {
   const key = process.env.GROQ_API_KEY;
   if (!key) throw new Error('Set GROQ_API_KEY in .env before generating milestone questions.');
   const response = await fetchImpl('https://api.groq.com/openai/v1/chat/completions', {
@@ -33,11 +33,15 @@ export async function groqJson({ messages, model, temperature = 0, fetchImpl = f
     body: JSON.stringify({
       model: model || process.env.GROQ_EXAM_MODEL || 'openai/gpt-oss-120b',
       temperature,
-      response_format: { type: 'json_object' },
+      response_format: responseFormat,
       messages,
     }),
   });
-  if (!response.ok) throw new Error(`Groq returned ${response.status}.`);
+  if (!response.ok) {
+    throw Object.assign(new Error(`Groq returned ${response.status}.`), {
+      providerStatus: response.status,
+    });
+  }
   const body = await response.json();
   return parseModelJson(body.choices?.[0]?.message?.content || '');
 }
