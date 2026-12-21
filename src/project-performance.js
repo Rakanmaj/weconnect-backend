@@ -7,6 +7,7 @@ import { fail, validate, validId } from './errors.js';
 import { overallLevel } from './growth-grading.js';
 import { evaluationRubric,readSettings } from './platform-settings.js';
 import { notifyProjectActivity } from './workflow-data.js';
+import { loadMilestoneEvidence, milestonesReady, requireCompletedCodeReview } from './project-code-review.js';
 
 const reviewSchema = z.object({
   rubricVersion: z.number().int(),
@@ -57,19 +58,10 @@ export function registerProjectEvaluations(router, pool, loadProject) {
         fail(409, 'A final evaluation has already been published for this developer.');
       }
       if (data.rubricVersion !== rubric.version) fail(409, 'The rubric changed. Reload it before evaluating.');
-      const { rows: evidence } = await client.query(`SELECT p.id AS milestone_id,s.id AS submission_id,s.status,
-        latest.id AS version_id,latest.version,
-        CASE WHEN project.deadline IS NOT NULL AND submitted.first_submitted_at IS NOT NULL AND NOT submitted.contains_legacy
-          THEN (submitted.first_submitted_at AT TIME ZONE 'Asia/Amman')::date <= project.deadline END AS on_time
-        FROM project_milestones p JOIN company_projects project ON project.id=p.project_id
-        LEFT JOIN phase_submissions s ON s.milestone_id=p.id AND s.match_id=$2
-        LEFT JOIN LATERAL (SELECT id,version FROM project_submission_versions WHERE submission_id=s.id ORDER BY version DESC LIMIT 1) latest ON true
-        LEFT JOIN LATERAL (SELECT min(submitted_at) AS first_submitted_at,bool_or(legacy) AS contains_legacy FROM project_submission_versions WHERE submission_id=s.id) submitted ON true
-        WHERE p.project_id=$1 ORDER BY p.position`, [project.id, matchId]);
-      if (!evidence.length || evidence.some(phase => !['submitted','accepted'].includes(phase.status))) {
-        fail(409, 'All milestones must have a submission ready for review before final evaluation.');
-      }
+      const evidence = await loadMilestoneEvidence(client, project.id, matchId);
+      if (!milestonesReady(evidence)) fail(409, 'All milestones must have a submission ready for review before final evaluation.');
       if (!evidenceMatches(evidence, data.submissionIds)) fail(409, 'A submission has changed. Refresh and review its latest version.');
+      await requireCompletedCodeReview(client, matchId, evidence);
       const score = round(rubric.criteria.reduce((sum, { key, weight }) => sum + data.scores[key] * weight / 5, 0));
       const requirementsAccuracy = data.scores.requirementsUnderstanding * 20;
       const onTime = evidence.some(phase => phase.on_time === null) ? null : evidence.every(phase => phase.on_time);

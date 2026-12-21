@@ -15,10 +15,10 @@ cp .env.example .env
 Set DATABASE_URL in .env. The real local .env, account data, uploads and development
 mail are intentionally excluded from Git. This does not change existing local credentials.
 
-Create the database yourself, then run database/weconnect_weeks_1_4.sql in pgAdmin,
-or explicitly run npm run db:migrate after configuring the connection. The server
-does not create, migrate or seed a database automatically. The combined SQL includes
-the current Weeks 1-4 schema and starter learning catalogue.
+Create the database, set `DATABASE_URL`, and run `npm run db:migrate` to
+apply the full schema and starter learning catalogue. Back up an existing
+database before migrating it. The server does not run migrations or seed data
+on startup. The Weeks 1–4 SQL file covers the early schema only.
 
 ```bash
 npm run dev
@@ -55,10 +55,11 @@ frontend inside the same parent directory, then build the frontend first.
 - Timed attempts, saved answers, objective bounded JavaScript checks and admin review.
 - Best-effort integrity warnings, exam stop and duplicate-safe completion credit.
 
-Automatic grading and company project persistence are included in the AI integration.
-See [AI grading configuration and failure handling](docs/AI_GRADING_INTEGRATION.md).
-Adaptive assessment follow-ups remain unfinished. Browser protections cannot guarantee blocking OS screenshots.
-Finance has no payment gateway, automatic charging or escrow.
+Automatic assessment grading includes adaptive written follow-ups. See [AI grading configuration and failure handling](docs/AI_GRADING_INTEGRATION.md). Browser protections cannot guarantee blocking OS screenshots.
+
+Company workflows include project matching, milestone delivery and evaluation, code-review meetings, interviews, offers, disputes and reporting. Finance uses manually confirmed invoices and payouts. Paid projects also support a hire offer instead of a purchase.
+
+See [GitHub publishing and invitations](docs/GITHUB_PUBLISHING.md) for milestone delivery, private review copies, and purchased source exports.
 
 ## Mail and database guides
 

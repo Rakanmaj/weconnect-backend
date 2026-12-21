@@ -24,6 +24,13 @@ export function getConfig() {
     smtpSecure: process.env.SMTP_SECURE === 'true',
     smtpUser: process.env.SMTP_USER,
     smtpPassword: process.env.SMTP_PASSWORD,
+    githubApp: {
+      id: process.env.GITHUB_APP_ID,
+      slug: process.env.GITHUB_APP_SLUG,
+      clientId: process.env.GITHUB_APP_CLIENT_ID,
+      clientSecret: process.env.GITHUB_APP_CLIENT_SECRET,
+      privateKeyFile: process.env.GITHUB_APP_PRIVATE_KEY_FILE && resolve(backendRoot, process.env.GITHUB_APP_PRIVATE_KEY_FILE),
+    },
     runnerUrl: process.env.CODE_RUNNER_URL || '',
     runnerMode: process.env.CODE_RUNNER_MODE || 'local',
     runnerToken: process.env.CODE_RUNNER_TOKEN || '',

@@ -25,6 +25,10 @@ try {
   await pool.query(await readFile(new URL('../../database/016_release_workflows.sql', import.meta.url), 'utf8'));
   await pool.query(await readFile(new URL('../../database/017_private_source_archives.sql', import.meta.url), 'utf8'));
   await pool.query(await readFile(new URL('../../database/018_assessment_followups.sql', import.meta.url), 'utf8'));
+  await pool.query(await readFile(new URL('../../database/019_project_code_reviews.sql', import.meta.url), 'utf8'));
+  await pool.query(await readFile(new URL('../../database/020_paid_project_hire_offers.sql', import.meta.url), 'utf8'));
+  await pool.query(await readFile(new URL('../../database/021_github_publishing.sql', import.meta.url), 'utf8'));
+  await pool.query(await readFile(new URL('../../database/022_github_milestone_collaboration.sql', import.meta.url), 'utf8'));
   console.log("WeConnect schemas are ready.");
 } catch (error) {
   console.error("Schema setup failed:", error.code || error.message);
