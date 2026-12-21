@@ -3,7 +3,13 @@
 export async function loadEligibleDevelopers(client, project) {
   const params = [project.weekly_hours, project.matching_experience_max ?? null, project.id ?? null];
   const { rows } = await client.query(`
+    WITH recent_recommendations AS (
+      SELECT developer_id,count(*)::int AS total FROM project_matches
+      WHERE created_at>=NOW()-INTERVAL '30 days' AND project_id IS DISTINCT FROM $3::uuid
+      GROUP BY developer_id
+    )
     SELECT u.id, u.first_name, u.last_name, d.career_path, d.skills, d.weekly_hours, d.years_experience,
+      coalesce(recent_recommendations.total,0) AS recent_recommendation_count,
       practice.completions, practice.reviewed_projects, practice.practice_skills,
       (SELECT max(a.score) FROM growth_attempts a JOIN growth_activities g ON g.id=a.activity_id
         JOIN growth_activity_versions av ON av.activity_id=a.activity_id AND av.version=a.version
@@ -11,6 +17,7 @@ export async function loadEligibleDevelopers(client, project) {
     FROM users u
     JOIN developer_profiles d ON d.user_id=u.id
     JOIN account_verifications v ON v.user_id=u.id AND v.status='verified'
+    LEFT JOIN recent_recommendations ON recent_recommendations.developer_id=u.id
     CROSS JOIN LATERAL (
       SELECT count(*)::int AS completions,
         count(*) FILTER (WHERE a.kind='project')::int AS reviewed_projects,

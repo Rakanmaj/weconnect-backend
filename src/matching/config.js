@@ -12,6 +12,6 @@ export function matchingConfig() {
     aiModel: process.env.MATCHING_MODEL || process.env.GROQ_EXAM_MODEL || 'openai/gpt-oss-120b',
     aiTimeoutMs: Number(process.env.MATCHING_TIMEOUT_MS || 25000),
     dossierPacketVersion: 1,
-    rubricVersion: 1,
+    rubricVersion: 2,
   };
 }

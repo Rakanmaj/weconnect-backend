@@ -8,7 +8,7 @@ function normalizeBullets(list) {
       evidenceKeys: Array.isArray(keys) ? keys.map(key => String(key).trim()).filter(Boolean) : [],
       unknown: item.unknown === true,
     };
-  }).filter(item => item && item.text);
+  }).filter(item => item && item.text && item.evidenceKeys.some(Boolean));
 }
 
 function coerceDeveloperId(value, allowedIds) {
