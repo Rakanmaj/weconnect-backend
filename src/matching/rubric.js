@@ -20,11 +20,16 @@ function normalizeSkill(value) {
   return String(value || '').trim().toLowerCase();
 }
 
+export function relevantAssessments(packet, careerPath) {
+  return (packet?.demonstrated?.assessments || []).filter(assessment =>
+    assessment.bestScore != null && (!careerPath || !assessment.careerPaths?.length || assessment.careerPaths.includes(careerPath)));
+}
+
 function skillEvidence(packet, briefSkills) {
   const wanted = new Set((briefSkills || []).map(normalizeSkill));
   const demonstrated = new Set((packet?.demonstrated?.skills || []).map(normalizeSkill));
   const claimed = new Set((packet?.claimed?.skills || []).map(normalizeSkill));
-  if (!wanted.size) return { score: 50, keys: [] };
+  if (!wanted.size) return { score: 50, keys: [], demonstratedHits: 0, claimedHits: 0 };
   let demonstratedHits = 0;
   let claimedHits = 0;
   const keys = [];
@@ -33,7 +38,6 @@ function skillEvidence(packet, briefSkills) {
   }
   for (const [index, skill] of (packet?.demonstrated?.skills || []).entries()) {
     if (wanted.has(normalizeSkill(skill))) {
-      demonstratedHits += 1;
       keys.push(`demonstrated.skill:${index}`);
     }
   }
@@ -42,7 +46,7 @@ function skillEvidence(packet, briefSkills) {
     else if (claimed.has(skill)) claimedHits += 1;
   }
   const score = Math.round(((demonstratedHits * 2 + claimedHits) / (wanted.size * 2)) * 100);
-  return { score: Math.min(100, Math.max(0, score)), keys: [...new Set(keys)] };
+  return { score: Math.min(100, Math.max(0, score)), keys: [...new Set(keys)], demonstratedHits, claimedHits };
 }
 
 export function computeRubric(brief, packet) {
@@ -53,7 +57,7 @@ export function computeRubric(brief, packet) {
   const practiceScore = Math.min(100, Math.round((completions / 8) * 100));
   const activityKeys = (packet?.demonstrated?.activities || []).slice(0, 5).map(row => row.id);
 
-  const assessments = packet?.demonstrated?.assessments || [];
+  const assessments = relevantAssessments(packet, brief?.career_path);
   const assessmentKeys = assessments.map(row => row.id);
   const bestAssessment = assessments.length
     ? Math.max(...assessments.map(row => Number(row.bestScore || 0)))
@@ -62,10 +66,7 @@ export function computeRubric(brief, packet) {
   const projects = packet?.demonstrated?.companyProjects || [];
   const deliveryKeys = projects.map(row => row.id);
   const completed = projects.filter(row => row.outcome === 'completed');
-  const deliveryScore = projects.length
-    ? Math.min(100, Math.round((completed.length / Math.max(projects.length, 1)) * 60
-      + (completed.reduce((sum, row) => sum + Number(row.score || 0), 0) / Math.max(completed.length, 1)) * 0.4))
-    : null;
+  const deliveryScore = scoreDelivery(projects, completed);
 
   const skills = skillEvidence(packet, brief?.skills || []);
   const requirementsFit = pathMatch == null
@@ -99,8 +100,34 @@ export function computeRubric(brief, packet) {
     dimensions,
     evidenceByDimension,
     unknowns,
+    skillCoverage: { demonstrated: skills.demonstratedHits, claimed: skills.claimedHits },
     totalScore: weightedRubricTotal(dimensions),
   };
+}
+
+function scoreDelivery(projects, completed) {
+  if (!projects.length) return null;
+  if (!completed.length) return 0;
+  const average = values => values.reduce((sum, value) => sum + value, 0) / values.length;
+  const quality = completed
+    .filter(project => project.score != null)
+    .map(project => Number(project.score));
+  const onTime = completed
+    .filter(project => typeof project.onTime === 'boolean')
+    .map(project => project.onTime ? 100 : 0);
+  const accuracy = completed
+    .filter(project => project.requirementsAccuracy != null)
+    .map(project => Number(project.requirementsAccuracy));
+  const evidence = [[quality, 0.6], [onTime, 0.2], [accuracy, 0.2]];
+  let total = 0;
+  let weight = 0;
+  for (const [values, contribution] of evidence) {
+    if (!values.length) continue;
+    total += average(values) * contribution;
+    weight += contribution;
+  }
+  const completionRate = completed.length / projects.length;
+  return Math.min(100, Math.round(weight ? completionRate * 60 + (total / weight) * 0.4 : completionRate * 100));
 }
 
 export function weightedRubricTotal(dimensions) {

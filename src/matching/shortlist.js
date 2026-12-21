@@ -1,6 +1,7 @@
 import { rankDevelopers } from '../marketplace.js';
 import { expandSkillTerms } from './embeddings/skill-catalog.js';
 import { embeddingSimilarityForMatch, embeddingStatus } from './embeddings/store.js';
+import { relevantAssessments } from './rubric.js';
 
 const RELATED_PATHS = {
   'Full-Stack Developer': new Set(['Frontend Developer', 'Backend Developer', 'Full-Stack Developer']),
@@ -46,8 +47,8 @@ function deliveryScore(packet) {
   return Math.min(1, (completed.length * 0.15) + (avg / 100) * 0.5);
 }
 
-function assessmentScore(packet) {
-  const rows = packet?.demonstrated?.assessments || [];
+function assessmentScore(packet, careerPath) {
+  const rows = relevantAssessments(packet, careerPath);
   if (!rows.length) return null;
   const best = Math.max(...rows.map(row => Number(row.bestScore || 0)));
   return Math.min(1, best / 100);
@@ -62,11 +63,11 @@ export function scoreForShortlist(brief, row, packet, semanticScore) {
   const path = pathAffinity(brief.career_path, row.career_path || packet?.identity?.careerPath);
   const practice = Math.min(1, Number(packet?.demonstrated?.completionCount ?? row.completions ?? 0) / 8);
   const placement = row.placement_score == null ? null : Math.min(1, Number(row.placement_score) / 100);
-  const assessment = assessmentScore(packet);
+  const assessment = assessmentScore(packet, brief.career_path);
   const delivery = deliveryScore(packet);
   const milestones = Math.min(1, Number(packet?.demonstrated?.milestonesAccepted ?? 0) / 5);
 
-  const placementComponent = assessment ?? placement ?? 0.25;
+  const placementComponent = assessment ?? (packet ? null : placement) ?? 0.25;
   const embeddingSim = semanticScore ?? (packet ? embeddingSimilarityForMatch(brief, packet) : 0);
   const total = (
     skills.score * 0.28 +
@@ -100,12 +101,17 @@ export function shortlistCandidates(brief, rows, dossiersById, limit = 20, seman
     const packet = dossiersById.get(row.id)?.packet;
     return { row, shortlist: scoreForShortlist(brief, row, packet, semanticScores.get(row.id)) };
   });
-  scored.sort((a, b) => b.shortlist.total - a.shortlist.total || String(a.row.id).localeCompare(String(b.row.id)));
+  scored.sort((a, b) => b.shortlist.total - a.shortlist.total ||
+    recentRecommendations(a.row) - recentRecommendations(b.row) || String(a.row.id).localeCompare(String(b.row.id)));
   const top = scored.slice(0, limit);
   const legacy = rankDevelopers(brief, rows);
   const legacyTopId = legacy[0]?.id;
   const inShortlist = top.some(entry => entry.row.id === legacyTopId);
   return { candidates: top, legacyAlgorithmTopIncluded: inShortlist, poolSize: rows.length };
+}
+
+export function recentRecommendations(row) {
+  return Number(row.recent_recommendation_count || 0);
 }
 
 export function embeddingShortlistPlaceholder() {

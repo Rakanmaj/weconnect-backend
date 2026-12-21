@@ -51,6 +51,21 @@ test('validateAiRanking rejects fabricated evidence keys', () => {
   assert.equal(validated[0].strengths.length, 0);
 });
 
+test('a model bullet with no evidence does not discard the rest of a valid ranking', () => {
+  const dossiers = new Map([[idA, { packet: packetA }]]);
+  const rubricById = new Map([[idA, computeRubric(brief, packetA)]]);
+  const [validated] = validateAiRanking({
+    candidates: [{
+      developerId: idA,
+      gaps: [{ text: 'Unsupported gap.', evidenceKeys: [] }],
+      strengths: [{ text: 'React demonstrated.', evidenceKeys: ['demonstrated.skill:0'] }],
+    }],
+  }, dossiers, rubricById);
+  assert.equal(validated.developerId, idA);
+  assert.deepEqual(validated.gaps, []);
+  assert.equal(validated.strengths.length, 1);
+});
+
 test('validateAiRanking clamps dimension deltas to rubric bounds', () => {
   const dossiers = new Map([[idA, { packet: packetA }]]);
   const rubricById = new Map([[idA, computeRubric(brief, packetA)]]);

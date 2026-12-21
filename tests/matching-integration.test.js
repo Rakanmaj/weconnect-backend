@@ -10,6 +10,7 @@ import { computeProjectMatches } from '../src/matching/run-match.js';
 import { createGroqMatchingProvider } from '../src/matching/ai/providers/groq.js';
 import { validateAiRanking } from '../src/matching/ai/validate.js';
 import { computeRubric } from '../src/matching/rubric.js';
+import { loadEligibleDevelopers } from '../src/matching/eligible.js';
 
 const origin = 'http://localhost:3000';
 const password = 'MatchingIntegration2026!';
@@ -87,6 +88,7 @@ before(async () => {
     '012_project_matching_settings.sql',
     '013_cv_extraction_status.sql',
     '014_match_run_audit.sql',
+    '016_release_workflows.sql',
   ]) {
     await fixture.db.exec(await schema(name));
   }
@@ -316,4 +318,63 @@ test('Groq live provider when API key is configured', async (t) => {
   } catch (error) {
     assert.ok(raw.candidates[0]?.developerId, `Groq responded but strict validation failed: ${error.message}`);
   }
+});
+
+test('real match and hiring APIs rotate over eight equally eligible developers across two projects', async () => {
+  const skills = ['Svelte', 'Go', 'Redis'];
+  const hash = await hashPassword(password);
+  const profiles = [];
+  const createPeer = (number, overrides = {}) => makeDeveloper(fixture, app, hash, {
+    email: `rotation-${number}@match.test`, firstName: 'Rotation candidate',
+    careerPath: 'Full-Stack Developer', skills, yearsExperience: 1, weeklyHours: 25, ...overrides,
+  });
+  for (let i = 0; i < 8; i++) profiles.push(await createPeer(i));
+  const unavailable = await createPeer('unavailable', { weeklyHours: 5 });
+  const overCap = await createPeer('over-cap', { yearsExperience: 8 });
+  const unverified = await createPeer('unverified');
+  await fixture.pool.query("UPDATE account_verifications SET status='draft' WHERE user_id=$1", [unverified]);
+  const suspended = await createPeer('suspended');
+  await fixture.pool.query("UPDATE users SET account_status='suspended' WHERE id=$1", [suspended]);
+
+  async function publish(title) {
+    const { body } = await send(owner, 'post', '/company/projects', {
+      ...form, title, skills: skills.join(', '),
+    }).expect(201);
+    const id = body.project.id;
+    await fixture.pool.query('UPDATE company_projects SET matching_experience_max=2 WHERE id=$1', [id]);
+    await send(owner, 'post', `/company/projects/${id}/publish`, { revision: 0 }).expect(200);
+    return id;
+  }
+  async function matchIds(id) {
+    const { body } = await send(owner, 'post', `/company/projects/${id}/match`).expect(200);
+    return body.matches.map(item => item.developer_id);
+  }
+
+  const firstProject = await publish('Rotation fixture one');
+  const first = await matchIds(firstProject);
+  assert.equal(first.length, 4);
+  assert.deepEqual(await matchIds(firstProject), first);
+  const secondProject = await publish('Rotation fixture two');
+  const eligible = await loadEligibleDevelopers(fixture.pool, {
+    id: secondProject, weekly_hours: 20, matching_experience_max: 2,
+  });
+  for (const excluded of [unavailable, overCap, unverified, suspended]) {
+    assert.ok(!eligible.some(row => row.id === excluded));
+  }
+  assert.ok(eligible.some(row => row.id === first[0] && row.recent_recommendation_count === 1));
+  const second = await matchIds(secondProject);
+  assert.equal(second.length, 4);
+  assert.deepEqual([...new Set([...first, ...second])].sort(), [...profiles].sort());
+
+  for (const [id, expected] of [[firstProject, first], [secondProject, second]]) {
+    const { body } = await owner.get(`/api/company/hiring/recommendations/${id}`).expect(200);
+    assert.deepEqual(body.items.map(item => item.developer_id), expected);
+  }
+
+  // Cold history should not influence the next matching run.
+  await fixture.pool.query("UPDATE project_matches SET created_at=NOW()-INTERVAL '31 days' WHERE project_id=$1", [firstProject]);
+  const current = await loadEligibleDevelopers(fixture.pool, {
+    id: secondProject, weekly_hours: 20, matching_experience_max: 2,
+  });
+  assert.ok(current.some(row => row.id === first[0] && row.recent_recommendation_count === 0));
 });
