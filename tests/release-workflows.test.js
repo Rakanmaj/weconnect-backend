@@ -14,6 +14,7 @@ const password='ReleaseTestOnly2026!';
 const config={webOrigins:[origin],appUrl:origin,authLimit:1000,sessionDays:7,secureCookies:false};
 const send=(agent,method,path,body={})=>agent[method]('/api'+path).set('Origin',origin).send(body);
 let fixture,app,owner,outsider,developer,admin,project,match,versionId,archive;
+const hasAction=async (actor,key)=>(await actor.agent.get('/api/actions').expect(200)).body.items.some(item=>item.key===key);
 let aiMode = 'success';
 const aiInputs = [];
 const validSuggestion = {
@@ -40,7 +41,7 @@ before(async()=>{
   fixture=await testDatabase();
   const base=await readFile(new URL('../database/003_developer_growth.sql',import.meta.url),'utf8');
   await fixture.db.exec(base);
-  for(const name of ['008_company_marketplace','010_project_delivery_and_performance','011_matching_dossiers','012_project_matching_settings','013_cv_extraction_status','014_match_run_audit','015_profile_suggestions','016_release_workflows','016_release_workflows','017_private_source_archives','017_private_source_archives']) {
+  for(const name of ['008_company_marketplace','010_project_delivery_and_performance','011_matching_dossiers','012_project_matching_settings','013_cv_extraction_status','014_match_run_audit','015_profile_suggestions','016_release_workflows','016_release_workflows','017_private_source_archives','017_private_source_archives','020_paid_project_hire_offers','020_paid_project_hire_offers']) {
     await fixture.db.exec(await readFile(new URL('../database/'+name+'.sql',import.meta.url),'utf8'));
   }
   app=createApp({
@@ -233,20 +234,32 @@ test('company shortlists a verified match and completes interviews, offers, noti
   await send(outsider.agent,'post',company+'/interviews',form).expect(404);
   const {item:interview}=(await send(owner.agent,'post',company+'/interviews',form).expect(201)).body;
   const interviewPath='/interviews/'+interview.id;
+  assert.equal(await hasAction(developer,'interview:'+interview.id),true);
+  assert.equal(await hasAction(owner,'interview:'+interview.id),false);
+  assert.equal(await hasAction(outsider,'interview:'+interview.id),false);
   await send(developer.agent,'put',personal+interviewPath,{action:'requestReschedule',version:1,reply:'Please choose another time.'}).expect(200);
   await send(owner.agent,'put',company+interviewPath,{action:'reschedule',version:1,...form}).expect(409);
   await send(owner.agent,'put',company+interviewPath,{action:'reschedule',version:2,...form}).expect(200);
   await send(developer.agent,'put',personal+interviewPath,{action:'confirm',version:3}).expect(200);
   await send(owner.agent,'put',company+interviewPath,{action:'complete',version:4}).expect(409);
+  assert.equal(await hasAction(developer,'interview:'+interview.id),false);
+  assert.equal(await hasAction(owner,'interview:'+interview.id),false);
   await fixture.pool.query("UPDATE hiring_interviews SET begins_at=NOW()-INTERVAL '1 minute' WHERE id=$1",[interview.id]);
+  assert.equal(await hasAction(owner,'interview:'+interview.id),true);
   await send(owner.agent,'put',company+interviewPath,{action:'complete',version:4}).expect(200);
+  assert.equal(await hasAction(owner,'interview:'+interview.id),false);
+  assert.equal(await hasAction(owner,'offer-ready:'+candidate.id),true);
   const offer={position:'Engineer',salary:1000,currency:'JOD',expiresAt:future,terms:'Full time with review period.'};
   const {item:expired}=(await send(owner.agent,'post',company+'/offers',offer).expect(201)).body;
   await fixture.pool.query("UPDATE hiring_offers SET expires_at=NOW()-INTERVAL '1 minute' WHERE id=$1",[expired.id]);
   await send(developer.agent,'post',personal+'/offers/'+expired.id+'/reply',{action:'accepted'}).expect(409);
   const {item:live}=(await send(owner.agent,'post',company+'/offers',offer).expect(201)).body;
   await send(owner.agent,'post',company+'/hire',{offerId:live.id}).expect(409);
+  assert.equal(await hasAction(developer,'offer:'+live.id),true);
+  assert.equal(await hasAction(owner,'offer-ready:'+candidate.id),false);
   await send(developer.agent,'post',personal+'/offers/'+live.id+'/reply',{action:'accepted'}).expect(200);
+  assert.equal(await hasAction(developer,'offer:'+live.id),false);
+  assert.equal(await hasAction(owner,'offer:'+live.id),true);
   await send(owner.agent,'post',company+'/hire',{offerId:live.id}).expect(200);
   await send(owner.agent,'post',company+'/hire',{offerId:live.id}).expect(200);
   const inbox=(await developer.agent.get('/api/inbox').expect(200)).body.items;
@@ -272,6 +285,10 @@ test('manual finance protects tenant source, freezes prices, exports records, an
   await owner.agent.get('/api/company/projects/'+project+'/evidence/'+archive).expect(404);
   await owner.agent.get('/api'+route+'/source/'+archive).expect(404);
   const action='/admin/finance/'+invoice.id+'/action';
+  const receipt='/developer/finance/'+invoice.id+'/received';
+  assert.equal(await hasAction(admin,'payout:'+invoice.id),true);
+  assert.equal(await hasAction(developer,'payout:'+invoice.id),false);
+  await send(developer.agent,'post',receipt).expect(409);
   await send(owner.agent,'post',action,{action:'confirm',reference:'receipt 0001'}).expect(403);
   await send(admin.agent,'post',action,{action:'confirm',reference:'receipt 0001'}).expect(200);
   await outsider.agent.get('/api'+route+'/source').expect(404);
@@ -279,7 +296,18 @@ test('manual finance protects tenant source, freezes prices, exports records, an
   assert.equal(source[0].repository_url,'https://example.test/private-source');
   await outsider.agent.get('/api'+route+'/source/'+archive).expect(404);
   await owner.agent.get('/api'+route+'/source/'+archive).expect('Content-Type',/application\/zip/).expect(200);
+  assert.equal(await hasAction(developer,'payout:'+invoice.id),true);
+  assert.equal(await hasAction(admin,'payout:'+invoice.id),false);
+  await send(admin.agent,'post',action,{action:'payout',reference:'payout 0001'}).expect(409);
+  await send(owner.agent,'post',receipt).expect(403);
+  await send(developer.agent,'post',receipt).expect(204);
+  await send(developer.agent,'post',receipt).expect(204);
+  const {rows:[audit]}=await fixture.pool.query("SELECT count(*)::int AS count FROM platform_audit WHERE action='purchase.received' AND subject_id=$1",[invoice.id]);
+  assert.equal(audit.count,1);
+  assert.equal(await hasAction(developer,'payout:'+invoice.id),false);
+  assert.equal(await hasAction(admin,'payout:'+invoice.id),true);
   await send(admin.agent,'post',action,{action:'payout',reference:'payout 0001'}).expect(200);
+  assert.equal(await hasAction(admin,'payout:'+invoice.id),false);
   const earnings=(await developer.agent.get('/api/developer/finance').expect(200)).body.items;
   assert.equal(Number(earnings[0].payout),750);
   await send(admin.agent,'put','/admin/finance/subscriptions/'+owner.id,{plan:'growth',status:'active',validUntil:'2099-01-01'}).expect(200);
@@ -289,6 +317,59 @@ test('manual finance protects tenant source, freezes prices, exports records, an
   await send(admin.agent,'post',action,{action:'reverse',reference:'reversal 0001'}).expect(200);
   await owner.agent.get('/api'+route+'/source/'+archive).expect(404);
   await owner.agent.get('/api'+route+'/source').expect(404);
+});
+
+test('a completed paid project can lead to an accepted hire instead of an invoice',async()=>{
+  const {rows:[{id:paidProject}]}=await fixture.pool.query(
+    "INSERT INTO company_projects(company_user_id,title,project_type,status,created_by) VALUES($1,'Paid project hire','paid','active',$1) RETURNING id",[owner.id]);
+  await fixture.pool.query('INSERT INTO project_briefs(project_id,budget) VALUES($1,900)',[paidProject]);
+  const {rows:[{id:matchId}]}=await fixture.pool.query(
+    "INSERT INTO project_matches(project_id,developer_id,rank,total_score,status) VALUES($1,$2,1,90,'accepted') RETURNING id",[paidProject,developer.id]);
+  const offer={matchId,position:'Backend Engineer',salary:1400,currency:'JOD',expiresAt:new Date(Date.now()+3600000).toISOString(),terms:'Full-time position.'};
+  const endpoint='/company/hiring/paid-project-offers';
+  const invoiceEndpoint='/company/finance/invoices';
+  const invoiceData={matchId,currency:'JOD'};
+  await send(owner.agent,'post',endpoint,offer).expect(404);
+  const {rows:[{id:milestoneId}]}=await fixture.pool.query("INSERT INTO project_milestones(project_id,position,title) VALUES($1,1,'Implemented features') RETURNING id",[paidProject]);
+  const {rows:[{id:submissionId}]}=await fixture.pool.query("INSERT INTO phase_submissions(match_id,milestone_id,summary) VALUES($1,$2,'Implementation') RETURNING id",[matchId,milestoneId]);
+  const {rows:[{id:version}]}=await fixture.pool.query(
+    "INSERT INTO project_submission_versions(submission_id,version,checked,summary,repository_url) VALUES($1,1,TRUE,'Implementation','https://github.com/example/demo') RETURNING id",[submissionId]);
+  await fixture.pool.query(
+    "INSERT INTO project_evaluations(match_id,reviewer_id,rubric_version,rubric,scores,feedback,submission_evidence,score,requirements_accuracy,on_time,outcome) VALUES($1,$2,1,'{}','{}','Completed',$3,92,92,TRUE,'completed')",
+    [matchId,owner.id,JSON.stringify([{version_id:version}])]);
+  await send(outsider.agent,'post',endpoint,offer).expect(404);
+  await send(developer.agent,'post',endpoint,offer).expect(403);
+  const issue = async () => (await send(owner.agent,'post',endpoint,offer).expect(201)).body.item;
+  const first=await issue();
+  assert.equal(first.replaces_project_purchase,true);
+  const candidate=first.candidate_id;
+  await send(owner.agent,'post',endpoint,offer).expect(409);
+  await send(owner.agent,'post',invoiceEndpoint,invoiceData).expect(409);
+  const personal='/developer/hiring/'+candidate+'/offers/';
+  const reply=(item,action)=>send(developer.agent,'post',personal+item.id+'/reply',{action});
+  const developerView=(await developer.agent.get('/api/developer/hiring').expect(200)).body;
+  assert.equal(developerView.offers.find(item=>item.id===first.id).replaces_project_purchase,true);
+  await reply(first,'rejected').expect(200);
+
+  const {item:invoice}=(await send(owner.agent,'post',invoiceEndpoint,invoiceData).expect(201)).body;
+  await send(owner.agent,'post',endpoint,offer).expect(409);
+  await send(admin.agent,'post','/admin/finance/'+invoice.id+'/action',{action:'reverse',reference:'Cancelled before hiring.'}).expect(200);
+
+  const expiring=await issue();
+  await fixture.pool.query("UPDATE hiring_offers SET expires_at=NOW()-INTERVAL '1 minute' WHERE id=$1",[expiring.id]);
+  await reply(expiring,'accepted').expect(409);
+  const next=await issue();
+  const hiring='/company/hiring/'+candidate+'/hire';
+  await send(owner.agent,'post',hiring,{offerId:next.id}).expect(409);
+  await reply(next,'accepted').expect(200);
+  await send(owner.agent,'post',hiring,{offerId:next.id}).expect(200);
+  await send(owner.agent,'post',invoiceEndpoint,invoiceData).expect(409);
+  const finance=(await owner.agent.get('/api/company/finance').expect(200)).body;
+  assert.equal(finance.eligible.find(item=>item.match_id===matchId).candidate_status,'hired');
+  assert.equal(finance.items.filter(item=>item.project_id===paidProject&&item.status!=='reversed').length,0);
+  await owner.agent.get('/api/company/finance/'+invoice.id+'/source').expect(404);
+  const {rows:[hired]}=await fixture.pool.query('SELECT salary FROM project_hires WHERE project_id=$1 AND developer_id=$2',[paidProject,developer.id]);
+  assert.equal(Number(hired.salary),offer.salary);
 });
 
 test('authorized dispute resolution, contact receipt retry, rubric versioning, and account restoration',async()=>{

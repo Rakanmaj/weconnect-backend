@@ -6,6 +6,10 @@ import { transaction } from './db.js';
 import { fail, validate, validId } from './errors.js';
 import { detectType } from './profiles.js';
 import { notifyProjectActivity } from './workflow-data.js';
+import { readSourceZip,sourceZipLimit } from './github-archive.js';
+import { reservePublication,publishSource,milestoneCollaborationAvailable } from './github-publishing.js';
+import { inviteMilestoneCollaborator, milestoneShareTarget, milestoneShareTargets, reservePaidMilestoneShare } from './milestone-collaboration.js';
+import { codeReviewAvailable, invalidateCodeReview, readCodeReviews, respondToCodeReview } from './project-code-review.js';
 
 const deliveryStatuses = ['accepted', 'selected', 'hired'];
 const assignmentSelect = `
@@ -15,6 +19,13 @@ const assignmentSelect = `
   FROM project_matches m JOIN company_projects p ON p.id=m.project_id JOIN company_profiles c ON c.user_id=p.company_user_id
 `;
 const link = z.union([z.literal(''), z.url().max(2048).refine(value => URL.canParse(value) && ['http:', 'https:'].includes(new URL(value).protocol), 'Use an HTTP or HTTPS URL.')]);
+function isGitHubRepository(value) {
+  if (!URL.canParse(value)) return false;
+  const url = new URL(value);
+  return url.origin === 'https://github.com' && !url.username && !url.password && !url.search
+    && /^\/[a-z\d][a-z\d-]*\/[a-z\d_.-]+(?:\/|$)/i.test(url.pathname);
+}
+
 const progressSchema = z.object({
   revision: z.number().int().nonnegative(),
   checked: z.boolean(),
@@ -53,7 +64,7 @@ export async function loadEngagements(client, userId) {
   return { items, milestones, submissions, evaluations };
 }
 
-async function loadWorkspace(client, id, userId) {
+async function loadWorkspace(client, id, userId, github) {
   const item = await assignment(client, id, userId);
   const { rows: [brief] } = await client.query(`SELECT summary,career_path,skills,stack,difficulty,budget,functional_requirements,technical_requirements,deliverables
     FROM project_briefs WHERE project_id=$1`, [item.project_id]);
@@ -66,7 +77,11 @@ async function loadWorkspace(client, id, userId) {
   }
   const { rows: files } = await client.query(`SELECT ${fileFields} FROM project_evidence_files WHERE match_id=$1 ORDER BY original_name,id`, [item.id]);
   const { rows: [evaluation] } = await client.query('SELECT score,outcome,feedback,published_at FROM project_evaluations WHERE match_id=$1', [item.id]);
-  return { item, brief, phases, files, evaluation };
+  const [codeReview] = await readCodeReviews(client, [item.id]);
+  const shareTargets=await milestoneCollaborationAvailable(client,github) ? await milestoneShareTargets(client,item) : null;
+  return { item, brief, phases:phases.map(phase=>({
+    ...phase, githubShare:shareTargets?.has(phase.id) ? {reason:shareTargets.get(phase.id).reason} : null,
+  })), files, evaluation, codeReview: codeReview ?? null };
 }
 
 async function writablePhase(client, req) {
@@ -96,6 +111,7 @@ export async function registerPhaseFeedback(client, project, matchId, data) {
   if (rowCount) fail(409, 'A final evaluation has already been published for this assignment.');
   await client.query('UPDATE phase_submissions SET feedback=$2,status=$3,updated_at=NOW() WHERE id=$1',
     [submission.id, data.feedback, data.accept ? 'accepted' : 'revision']);
+  if (!data.accept) await invalidateCodeReview(client, matchId);
 }
 
 export async function readCompanyDelivery(client, project) {
@@ -104,11 +120,13 @@ export async function readCompanyDelivery(client, project) {
     FROM project_matches m JOIN users u ON u.id=m.developer_id
     WHERE m.project_id=$1 AND m.status IN ('accepted','selected','hired') ORDER BY m.rank`, [project.id]);
   const { rows: submissions } = await client.query(`SELECT s.id,s.match_id,s.milestone_id,s.status,s.summary,s.feedback,s.updated_at,
-    v.id AS version_id,v.version,v.demo_url,v.submitted_at,v.checked
+    v.id AS version_id,v.version,v.demo_url,v.submitted_at,v.checked,
+    COALESCE(v.repository_url<>'',false) AS has_repository,
+    CASE WHEN $2<>'paid' THEN v.repository_url END AS repository_url
     FROM phase_submissions s JOIN project_matches m ON m.id=s.match_id
     JOIN project_milestones phase ON phase.id=s.milestone_id AND phase.project_id=m.project_id
-    LEFT JOIN LATERAL (SELECT id,version,demo_url,submitted_at,checked FROM project_submission_versions WHERE submission_id=s.id ORDER BY version DESC LIMIT 1) v ON true
-    WHERE m.project_id=$1 AND m.status IN ('accepted','selected','hired')`, [project.id]);
+    LEFT JOIN LATERAL (SELECT id,version,demo_url,submitted_at,checked,repository_url FROM project_submission_versions WHERE submission_id=s.id ORDER BY version DESC LIMIT 1) v ON true
+    WHERE m.project_id=$1 AND m.status IN ('accepted','selected','hired')`, [project.id, project.project_type]);
   const { rows: progress } = await client.query(`SELECT d.match_id,d.milestone_id,d.checked,d.updated_at
     FROM project_phase_progress d JOIN project_matches m ON m.id=d.match_id
     JOIN project_milestones phase ON phase.id=d.milestone_id AND phase.project_id=m.project_id
@@ -116,20 +134,43 @@ export async function readCompanyDelivery(client, project) {
   const { rows: evaluations } = await client.query(`SELECT e.match_id,e.rubric_version,e.scores,e.feedback,e.score,e.requirements_accuracy,e.on_time,e.outcome,e.published_at
     FROM project_evaluations e JOIN project_matches m ON m.id=e.match_id WHERE m.project_id=$1`, [project.id]);
   const submissionIds = submissions.map(row => row.id);
-  const { rows: versions } = await client.query(`SELECT id,submission_id,version,checked,summary,demo_url,submitted_at
-    FROM project_submission_versions WHERE submission_id=ANY($1::uuid[]) ORDER BY submission_id,version DESC`, [submissionIds]);
+  const { rows: versions } = await client.query(`SELECT id,submission_id,version,checked,summary,demo_url,submitted_at,repository_url<>'' AS has_repository,
+    CASE WHEN $2<>'paid' THEN repository_url END AS repository_url
+    FROM project_submission_versions WHERE submission_id=ANY($1::uuid[]) ORDER BY submission_id,version DESC`, [submissionIds, project.project_type]);
   const versionIds = versions.map(row => row.id);
   const { rows: files } = await client.query(`SELECT ${fileFields} FROM project_evidence_files
     WHERE submission_version_id=ANY($1::uuid[]) AND mime_type<>'application/zip' ORDER BY original_name,id`, [versionIds]);
-  return { project, milestones, assignments, submissions, versions, progress, evaluations, files };
+  const codeReviewsEnabled = await codeReviewAvailable(client);
+  const codeReviews = codeReviewsEnabled ? await readCodeReviews(client, assignments.map(row => row.id)) : [];
+  return { project, milestones, assignments, submissions, versions, progress, evaluations, files, codeReviews, codeReviewsEnabled };
 }
 
-export function createDeliveryRouter(pool) {
+async function persistSubmission(client, item, milestoneId, draft, summary) {
+  const { rows: [existing] } = await client.query('SELECT * FROM phase_submissions WHERE match_id=$1 AND milestone_id=$2', [item.id, milestoneId]);
+  const { rows: [submission] } = await client.query(`INSERT INTO phase_submissions(match_id,milestone_id,summary) VALUES($1,$2,$3)
+    ON CONFLICT(match_id,milestone_id) DO UPDATE SET summary=EXCLUDED.summary,status='submitted',feedback='',updated_at=NOW() RETURNING id`,
+  [item.id, milestoneId, summary]);
+  if (existing) {
+    await client.query(`INSERT INTO project_submission_versions(submission_id,version,checked,summary,submitted_at,legacy)
+      VALUES($1,1,false,$2,$3,true) ON CONFLICT DO NOTHING`, [existing.id, existing.summary, existing.updated_at]);
+  }
+  const { rows: [version] } = await client.query(`INSERT INTO project_submission_versions(submission_id,version,checked,summary,demo_url,repository_url)
+    SELECT $1,COALESCE(max(version),0)+1,$2,$3,$4,$5 FROM project_submission_versions WHERE submission_id=$1 RETURNING id,version,submitted_at`,
+  [submission.id, draft.checked, summary, draft.demo_url, draft.repository_url]);
+  await client.query(`UPDATE project_evidence_files SET submission_version_id=$3
+    WHERE match_id=$1 AND milestone_id=$2 AND submission_version_id IS NULL`, [item.id, milestoneId, version.id]);
+  await client.query('UPDATE project_phase_progress SET summary=$3,revision=revision+1 WHERE match_id=$1 AND milestone_id=$2', [item.id, milestoneId, summary]);
+  await notifyProjectActivity(client,{user:item.company_user_id,company:item.company_user_id,key:'submission:'+version.id,
+    message:'New submission for '+item.title+'.',href:'/company/projects/'+item.project_id+'/submissions'},['Admin','Evaluator']);
+  return version;
+}
+
+export function createDeliveryRouter(pool,github) {
   const router = Router();
   const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 10485760, files: 1, fields: 0 } });
   const uploadLimit = rateLimit({ windowMs: 15 * 60 * 1000, limit: 60, standardHeaders: 'draft-8', legacyHeaders: false });
 
-  router.get('/:id', async (req, res) => res.json(await transaction(pool, client => loadWorkspace(client, req.params.id, req.user.id))));
+  router.get('/:id', async (req, res) => res.json(await transaction(pool, client => loadWorkspace(client, req.params.id, req.user.id, github))));
 
   function respond(status) {
     return async (req, res) => {
@@ -149,6 +190,13 @@ export function createDeliveryRouter(pool) {
   }
   router.post('/:id/accept', respond('accepted'));
   router.post('/:id/decline', respond('declined'));
+  router.post('/:id/code-review', async (req, res) => {
+    const review = await transaction(pool, async client => {
+      const item = await assignment(client, req.params.id, req.user.id, true);
+      return respondToCodeReview(client, item, req.body);
+    });
+    res.json({ review });
+  });
 
   router.put('/:id/phases/:milestoneId', async (req, res) => {
     const data = validate(progressSchema, req.body);
@@ -171,25 +219,63 @@ export function createDeliveryRouter(pool) {
       if (data.revision !== draft.revision && !legacySummary) fail(409, 'Reload the milestone before submitting.');
       const summary = draft.revision === 0 ? data.summary ?? draft.summary : draft.summary;
       if (summary.length < 5) fail(400, 'Save a submission summary before submitting.');
-      const { rows: [existing] } = await client.query('SELECT * FROM phase_submissions WHERE match_id=$1 AND milestone_id=$2', [item.id, milestoneId]);
-      const { rows: [submission] } = await client.query(`INSERT INTO phase_submissions(match_id,milestone_id,summary) VALUES($1,$2,$3)
-        ON CONFLICT(match_id,milestone_id) DO UPDATE SET summary=EXCLUDED.summary,status='submitted',feedback='',updated_at=NOW() RETURNING id`,
-      [item.id, milestoneId, summary]);
-      if (existing) {
-        await client.query(`INSERT INTO project_submission_versions(submission_id,version,checked,summary,submitted_at,legacy)
-          VALUES($1,1,false,$2,$3,true) ON CONFLICT DO NOTHING`, [existing.id, existing.summary, existing.updated_at]);
-      }
-      const { rows: [version] } = await client.query(`INSERT INTO project_submission_versions(submission_id,version,checked,summary,demo_url,repository_url)
-        SELECT $1,COALESCE(max(version),0)+1,$2,$3,$4,$5 FROM project_submission_versions WHERE submission_id=$1 RETURNING id,version,submitted_at`,
-      [submission.id, draft.checked, summary, draft.demo_url, draft.repository_url]);
-      await client.query(`UPDATE project_evidence_files SET submission_version_id=$3
-        WHERE match_id=$1 AND milestone_id=$2 AND submission_version_id IS NULL`, [item.id, milestoneId, version.id]);
-      await client.query('UPDATE project_phase_progress SET summary=$3,revision=revision+1 WHERE match_id=$1 AND milestone_id=$2', [item.id, milestoneId, summary]);
-      await notifyProjectActivity(client,{user:item.company_user_id,company:item.company_user_id,key:'submission:'+version.id,
-        message:'New submission for '+item.title+'.',href:'/company/projects/'+item.project_id+'/submissions'},['Admin','Evaluator']);
-      return version;
+      if (!isGitHubRepository(draft.repository_url)) fail(400, 'Add an HTTPS GitHub repository, commit, or pull request link before submitting.');
+      return persistSubmission(client,item,milestoneId,draft,summary);
     });
     res.json({ ok: true, version });
+  });
+
+  const publishUpload=multer({storage:multer.memoryStorage(),limits:{fileSize:sourceZipLimit,files:1,fields:1,fieldSize:24000}}).single('file');
+  router.post('/:id/phases/:milestoneId/github-invite',uploadLimit,async(req,res)=>{
+    const {id,milestoneId}=req.params;
+    if (!validId(milestoneId)) fail(404,'Milestone not found.');
+    const item=await assignment(pool,id,req.user.id);
+    if (!deliveryStatuses.includes(item.status)) fail(409,'This assignment cannot share milestone source.');
+    if (!await milestoneCollaborationAvailable(pool,github)) fail(503,'GitHub milestone invitations are unavailable.');
+    const initial=await milestoneShareTarget(pool,item,milestoneId);
+    const connection=item.project_type==='paid' ? await reservePaidMilestoneShare(pool,github,req.user,initial) : null;
+    const result=await transaction(pool,async client=>{
+      const current=await assignment(client,id,req.user.id,true);
+      if (!deliveryStatuses.includes(current.status) || current.project_type!==item.project_type) {
+        fail(409,'This assignment changed. Reload before sharing milestone source.');
+      }
+      await client.query('SELECT owner_id FROM github_connections WHERE owner_id IN ($1,$2) ORDER BY owner_id FOR SHARE',
+        [req.user.id,current.company_user_id]);
+      const target=await milestoneShareTarget(client,current,milestoneId);
+      return inviteMilestoneCollaborator(client,github,req.user,current,target,initial,connection);
+    });
+    res.json(result);
+  });
+
+  router.post('/:id/phases/:milestoneId/publish',uploadLimit,publishUpload,async(req,res)=>{
+    let payload;
+    try { payload=JSON.parse(req.body?.payload); }
+    catch { fail(400,'Enter the milestone details before publishing.'); }
+    const data=validate(progressSchema.omit({repositoryUrl:true}).extend({summary:z.string().trim().min(5).max(10000)}),payload);
+    const {item}=await transaction(pool,async client=>{
+      const phase=await writablePhase(client,req);
+      if(phase.draft.revision!==data.revision) fail(409,'This milestone changed. Reload it before publishing.');
+      return phase;
+    });
+    if(!req.file||!req.file.originalname.toLowerCase().endsWith('.zip')) fail(400,'Choose a source ZIP to publish.');
+    const files=await readSourceZip(req.file.buffer);
+    const connection=await reservePublication(pool,github,req.user,'milestone',item.id,item.title);
+    const result=await transaction(pool,async client=>{
+      const phase=await writablePhase(client,req);
+      if(phase.draft.revision!==data.revision) fail(409,'This milestone changed. Reload it before publishing.');
+      const published=await publishSource(client,github,req.user,'milestone',item.id,connection,files,'WeConnect milestone delivery');
+      await client.query(`UPDATE project_phase_progress SET checked=$3,summary=$4,demo_url=$5,repository_url=$6,updated_at=NOW()
+        WHERE match_id=$1 AND milestone_id=$2`,[item.id,phase.milestoneId,data.checked,data.summary,data.demoUrl,published.url]);
+      const draft={checked:data.checked,demo_url:data.demoUrl,repository_url:published.url};
+      const version=await persistSubmission(client,phase.item,phase.milestoneId,draft,data.summary);
+      if(item.project_type==='paid') {
+        await client.query(`INSERT INTO project_evidence_files(match_id,milestone_id,submission_version_id,original_name,mime_type,byte_size,content)
+          VALUES($1,$2,$3,'weconnect-source.zip','application/zip',$4,$5)`,
+        [item.id,phase.milestoneId,version.id,req.file.size,req.file.buffer]);
+      }
+      return {version,commitUrl:published.url};
+    });
+    res.json({ok:true,...result});
   });
 
   router.post('/:id/phases/:milestoneId/files', uploadLimit, upload.single('file'), async (req, res) => {

@@ -15,11 +15,14 @@ import { createAdminOperationsRouter } from './admin-operations.js';
 import { createProfileSuggestionsRouter } from './profile-suggestions.js';
 import { createAdminPerformanceRouter, createDeveloperPerformanceRouter } from './project-performance.js';
 import { createHiringRouter } from './hiring.js';
+import { createActionInbox } from './action-inbox.js';
+import { createGitHubApi } from './github-api.js';
+import { createGitHubConnectionRouter } from './github-publishing.js';
 import { createFinanceRouter } from './finance.js';
 import { createDisputesRouter, createReleaseAdminRouter } from './release-admin.js';
 import { createContactRouter, createWorkflowInbox } from './workflow-notifications.js';
 
-export function createApp({ pool, config, logger = console, sendMail = createMailer(config), workflowAi }) {
+export function createApp({ pool, config, logger = console, sendMail = createMailer(config), workflowAi, github = createGitHubApi(config) }) {
   const app = express();
   app.disable("x-powered-by");
   app.use(helmet({ contentSecurityPolicy: { directives: { "upgrade-insecure-requests": config.production ? [] : null } }, strictTransportSecurity: config.production }));
@@ -35,7 +38,7 @@ export function createApp({ pool, config, logger = console, sendMail = createMai
       if ((origin && !config.webOrigins.includes(origin)) || req.get("sec-fetch-site") === "cross-site") {
         return res.status(403).json({ error: "This request origin is not allowed." });
       }
-      const uploadPath = /^\/(?:files\/(?:cv|certificate|identity|registration|avatar)|growth-files\/[a-f0-9-]{36}|engagements\/[a-f0-9-]{36}\/phases\/[a-f0-9-]{36}\/files)$/i;
+      const uploadPath = /^\/(?:files\/(?:cv|certificate|identity|registration|avatar)|growth-files\/[a-f0-9-]{36}|engagements\/[a-f0-9-]{36}\/phases\/[a-f0-9-]{36}\/(?:files|publish))$/i;
       const fileUpload = req.method === 'POST' && uploadPath.test(req.path) && req.is('multipart/form-data');
       if (!req.is("application/json") && !fileUpload) return res.status(415).json({ error: "Send form data as JSON." });
     }
@@ -60,15 +63,17 @@ export function createApp({ pool, config, logger = console, sendMail = createMai
   app.use('/api/company/talent', createCompanyTalentRouter(pool));
   app.use('/api/admin/operations', createAdminOperationsRouter(pool));
   app.use('/api/profile/suggestions', createProfileSuggestionsRouter(pool));
-  app.use('/api/engagements', createEngagementRouter(pool));
+  app.use('/api/engagements', createEngagementRouter(pool,github));
+  app.use('/api/github', createGitHubConnectionRouter(pool,github));
   app.use('/api/developer/performance', createDeveloperPerformanceRouter(pool));
   app.use('/api/admin/performance', createAdminPerformanceRouter(pool));
   app.use('/api/inbox', createWorkflowInbox(pool));
+  app.use('/api/actions', createActionInbox(pool));
   app.use('/api/contact', createContactRouter(pool));
   app.use('/api/admin/release', createReleaseAdminRouter(pool));
   for (const role of ['company','developer','admin']) {
     app.use('/api/'+role+'/hiring', createHiringRouter(pool,role,workflowAi));
-    app.use('/api/'+role+'/finance', createFinanceRouter(pool,role));
+    app.use('/api/'+role+'/finance', createFinanceRouter(pool,role,github));
     app.use('/api/'+role+'/disputes', createDisputesRouter(pool,role));
   }
 

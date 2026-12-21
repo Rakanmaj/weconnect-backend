@@ -13,6 +13,7 @@ import { analyzeProjectBrief, companyAiLimit, projectAnalysisInput } from './ai/
 import { notifyProjectActivity } from './workflow-data.js';
 import { createDeliveryRouter, loadEngagements, readCompanyDelivery, registerPhaseFeedback, sendCompanyProjectEvidence } from './project-delivery.js';
 import { registerProjectEvaluations } from './project-performance.js';
+import { registerCompanyCodeReviews } from './project-code-review.js';
 
 const createSchema = z.object({
   title: z.string().trim().min(3).max(180),
@@ -328,6 +329,7 @@ export function createCompanyProjectRouter(pool, workflowAi = {}) {
     res.json(view);
   });
   registerProjectEvaluations(router, pool, loadProject);
+  registerCompanyCodeReviews(router, pool, loadProject);
 
   router.post('/:id/hires', requireCompanyPermission('hiring:manage'), async (req, res) => {
     const {rows:[schema]}=await pool.query("SELECT to_regclass('public.hiring_offers') IS NOT NULL AS available");
@@ -350,10 +352,10 @@ export function createCompanyProjectRouter(pool, workflowAi = {}) {
   return router;
 }
 
-export function createEngagementRouter(pool) {
+export function createEngagementRouter(pool,github) {
   const router = Router();
   router.use(authenticationRequired(pool), roleRequired('developer'));
   router.get('/', async (req, res) => res.json(await loadEngagements(pool, req.user.id)));
-  router.use(createDeliveryRouter(pool));
+  router.use(createDeliveryRouter(pool,github));
   return router;
 }

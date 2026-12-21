@@ -7,6 +7,7 @@ import { fail, validate } from './errors.js';
 import { FIRST_SALARY_FEE } from './marketplace.js';
 import { audit, notify, notifyCompanyTeam, resourceId } from './workflow-data.js';
 import { companyAiLimit, explainHiringRecommendations, loadHiringEvidence } from './ai/company-workflows.js';
+import { activePurchaseAlternative, paidProjectHireEnabled, purchaseAlternativeFlag } from './project-purchase-options.js';
 
 const timestamp=z.iso.datetime({offset:true});
 const interviewForm=z.object({beginsAt:timestamp,meeting:z.string().trim().min(3).max(500)});
@@ -23,8 +24,11 @@ async function candidateFor(client,req) {
   const company=req.user.role==='company';
   const filter=company?'p.company_user_id':'c.developer_id';
   const actor=company?req.user.companyAccess.companyId:req.user.id;
-  const {rows:[candidate]}=await client.query(candidateSql+' WHERE c.id=$1 AND '+filter+'=$2 FOR UPDATE OF c,p',
-    [resourceId(req.params.id),actor]);
+  const keys=[resourceId(req.params.id),actor];
+  const where=' WHERE c.id=$1 AND '+filter+'=$2';
+  const {rowCount}=await client.query('SELECT p.id FROM hiring_candidates c JOIN company_projects p ON p.id=c.project_id'+where+' FOR UPDATE OF p',keys);
+  if(!rowCount) fail(404,'Hiring candidate not found.');
+  const {rows:[candidate]}=await client.query(candidateSql+where,keys);
   if(!candidate) fail(404,'Hiring candidate not found.');
   return candidate;
 }
@@ -37,8 +41,9 @@ async function hiringList(pool,req) {
   const {rows:interviews}=await pool.query('SELECT * FROM hiring_interviews WHERE candidate_id=ANY($1::uuid[]) ORDER BY created_at DESC,id',[ids]);
   const {rows:offers}=await pool.query(
     `SELECT id,candidate_id,position,salary,currency,expires_at,terms,created_at,decided_at,
+     ${purchaseAlternativeFlag} AS replaces_project_purchase,
      CASE WHEN status='sent' AND expires_at<=NOW() THEN 'expired' ELSE status END AS status
-     FROM hiring_offers WHERE candidate_id=ANY($1::uuid[]) ORDER BY created_at DESC,id`,[ids]);
+     FROM hiring_offers o WHERE candidate_id=ANY($1::uuid[]) ORDER BY created_at DESC,id`,[ids]);
   return {candidates,interviews,offers};
 }
 
@@ -55,6 +60,34 @@ function requireOpen(candidate) {
 const requireFuture=(date,label)=>{
   if(Date.parse(date)<=Date.now()) fail(400,'Choose a future '+label+'.');
 };
+
+async function shortlistCandidate(client,match,actor) {
+  const keys=[match.project_id,match.developer_id];
+  const {rows:[created]}=await client.query(
+    'INSERT INTO hiring_candidates(project_id,developer_id,created_by) VALUES($1,$2,$3) ON CONFLICT(project_id,developer_id) DO NOTHING RETURNING *',
+    [...keys,actor]);
+  if(created) {
+    await audit(client,actor,'candidate.shortlisted',created.id);
+    return created;
+  }
+  return (await client.query('SELECT * FROM hiring_candidates WHERE project_id=$1 AND developer_id=$2',keys)).rows[0];
+}
+
+async function sendOffer(client,candidate,data,actor,replacesPurchase=false) {
+  await client.query("UPDATE hiring_offers SET status='expired',decided_at=NOW() WHERE candidate_id=$1 AND status='sent' AND expires_at<=NOW()",[candidate.id]);
+  const open=await client.query("SELECT 1 FROM hiring_offers WHERE candidate_id=$1 AND status IN ('sent','accepted')",[candidate.id]);
+  if(open.rowCount) fail(409,'The candidate has an active offer.');
+  const flagColumn=replacesPurchase?',replaces_project_purchase':'';
+  const flagValue=replacesPurchase?',TRUE':'';
+  const {rows:[saved]}=await client.query(
+    `INSERT INTO hiring_offers(candidate_id,position,salary,currency,expires_at,terms${flagColumn})
+      VALUES($1,$2,$3,$4,$5,$6${flagValue}) RETURNING *`,
+    [candidate.id,data.position,data.salary,data.currency,data.expiresAt,data.terms]);
+  await audit(client,actor,'offer.sent',saved.id,{replacesProjectPurchase:replacesPurchase});
+  await candidateNotice(client,candidate,'offer-sent:'+saved.id,replacesPurchase
+    ?'Hiring offer instead of purchasing your submission':'New offer',true);
+  return saved;
+}
 
 async function projectRecommendations(pool, req) {
   const project = resourceId(req.params.projectId);
@@ -125,15 +158,41 @@ export function createHiringRouter(pool,role,workflowAi = {}) {
          AND m.status IN ('proposed','invited','accepted','selected')
          AND (m.status<>'invited' OR m.expires_at>NOW()) FOR UPDATE OF p`,[matchId,req.user.companyAccess.companyId]);
       if(!match) fail(404,'Eligible match not found.');
-      const keys=[match.project_id,match.developer_id];
-      const {rows:[created]}=await client.query(
-        'INSERT INTO hiring_candidates(project_id,developer_id,created_by) VALUES($1,$2,$3) ON CONFLICT(project_id,developer_id) DO NOTHING RETURNING *',
-        [...keys,req.user.id]);
-      if(created) {
-        await audit(client,req.user.id,'candidate.shortlisted',created.id);
-        return created;
+      return shortlistCandidate(client,match,req.user.id);
+    });
+    res.status(201).json({item});
+  });
+
+  router.post('/paid-project-offers',requireCompanyPermission('finance:view'),async(req,res)=>{
+    if(req.user.verificationStatus!=='verified') fail(403,'Verify your company before sending a hiring offer.');
+    const data=validate(offerForm.extend({matchId:z.uuid()}),req.body);
+    requireFuture(data.expiresAt,'offer expiry');
+    const item=await transaction(pool,async client=>{
+      if(!(await paidProjectHireEnabled(client))) fail(503,'Apply the database migration for paid project hiring.');
+      const {rows:[match]}=await client.query(
+        `SELECT p.id AS project_id,p.title,p.company_user_id,p.status AS project_status,m.developer_id
+         FROM project_matches m JOIN company_projects p ON p.id=m.project_id
+         JOIN project_briefs b ON b.project_id=p.id AND b.budget>0
+         JOIN project_evaluations e ON e.match_id=m.id AND e.outcome='completed'
+         JOIN account_verifications v ON v.user_id=m.developer_id AND v.status='verified'
+         JOIN users u ON u.id=m.developer_id AND u.account_status='active'
+         WHERE m.id=$1 AND p.company_user_id=$2 AND p.project_type='paid' AND p.status IN ('matched','active')
+           AND m.status IN ('accepted','selected') FOR UPDATE OF p`,[data.matchId,req.user.companyAccess.companyId]);
+      if(!match) fail(404,'Completed paid assignment not found.');
+      const {rowCount:invoice}=await client.query("SELECT 1 FROM manual_purchases WHERE project_id=$1 AND status<>'reversed'",[match.project_id]);
+      if(invoice) fail(409,'An invoice already exists for this project. Use the existing finance record or the regular hiring flow.');
+      const {rowCount:active}=await client.query(activePurchaseAlternative('$1'),[match.project_id]);
+      if(active) fail(409,'This project already has a hiring offer instead of a purchase.');
+      const candidate=await shortlistCandidate(client,match,req.user.id);
+      // The completed delivery evaluation is evidence for this specific offer.
+      if(candidate.status==='rejected') {
+        await client.query("UPDATE hiring_candidates SET status='shortlisted' WHERE id=$1",[candidate.id]);
+        candidate.status='shortlisted';
+        await audit(client,req.user.id,'candidate.reopened',candidate.id);
       }
-      return (await client.query('SELECT * FROM hiring_candidates WHERE project_id=$1 AND developer_id=$2',keys)).rows[0];
+      const open={...match,...candidate};
+      requireOpen(open);
+      return sendOffer(client,open,data,req.user.id,true);
     });
     res.status(201).json({item});
   });
@@ -180,15 +239,7 @@ export function createHiringRouter(pool,role,workflowAi = {}) {
       requireOpen(candidate);
       const done=await client.query("SELECT 1 FROM hiring_interviews WHERE candidate_id=$1 AND status='completed'",[candidate.id]);
       if(!done.rowCount) fail(409,'Complete an interview before sending an offer.');
-      await client.query("UPDATE hiring_offers SET status='expired',decided_at=NOW() WHERE candidate_id=$1 AND status='sent' AND expires_at<=NOW()",[candidate.id]);
-      const open=await client.query("SELECT 1 FROM hiring_offers WHERE candidate_id=$1 AND status IN ('sent','accepted')",[candidate.id]);
-      if(open.rowCount) fail(409,'The candidate has an active offer.');
-      const {rows:[saved]}=await client.query(
-        'INSERT INTO hiring_offers(candidate_id,position,salary,currency,expires_at,terms) VALUES($1,$2,$3,$4,$5,$6) RETURNING *',
-        [candidate.id,data.position,data.salary,data.currency,data.expiresAt,data.terms]);
-      await audit(client,req.user.id,'offer.sent',saved.id);
-      await candidateNotice(client,candidate,'offer-sent:'+saved.id,'New offer',true);
-      return saved;
+      return sendOffer(client,candidate,data,req.user.id);
     });
     res.status(201).json({item});
   });

@@ -10,6 +10,7 @@ const origin = 'http://localhost:3000';
 const password = 'ProjectDeliveryTest2026!';
 let fixture, app, owner, otherCompany, evaluator, developer, second, declined, fourth, expired, admin;
 let projectId, matchId, secondMatchId, declinedMatchId, expiredMatchId, milestoneId, firstVersion, secondVersion, fileId;
+const meetingDetails = () => ({ action:'request', beginsAt:new Date(Date.now()+60000).toISOString(), meetingUrl:'https://meet.example.test/review' });
 const send = (agent, method, path, body = {}) => agent[method]('/api' + path).set('Origin', origin).send(body);
 const project = () => '/company/projects/' + projectId;
 const workspace = () => '/engagements/' + matchId;
@@ -33,6 +34,9 @@ before(async () => {
     '012_project_matching_settings.sql',
     '013_cv_extraction_status.sql',
     '014_match_run_audit.sql',
+    '016_release_workflows.sql',
+    '019_project_code_reviews.sql',
+    '019_project_code_reviews.sql',
   ]) {
     await fixture.db.exec(await schema(name));
   }
@@ -130,9 +134,11 @@ test('ranked invites track four candidates, preserve responses, and exclude decl
 });
 
 test('milestone drafts stay private, evidence freezes with its version, and revisions preserve earlier submissions', async () => {
-  const draft = { revision:0, checked:true, summary:'First reproducible demo and setup.', demoUrl:'https://example.test/demo', repositoryUrl:'https://example.test/private-repo' };
+  const draft = { revision:0, checked:true, summary:'First reproducible demo and setup.', demoUrl:'https://example.test/demo', repositoryUrl:'https://github.com/example/private-repo/commit/123abc' };
   await second.agent.get('/api' + workspace()).expect(404);
   await send(declined.agent,'put','/engagements/' + declinedMatchId + '/phases/' + milestoneId,draft).expect(409);
+  await send(evaluator.agent,'post',review() + '/code-review',{ ...meetingDetails(), revision:0 }).expect(409);
+  await send(developer.agent,'post',phase(),{ summary:draft.summary }).expect(400);
   await send(developer.agent,'put',phase(),draft).expect(200);
   await send(developer.agent,'put',phase(),draft).expect(409);
   const upload = developer.agent.post('/api' + phase() + '/files').set('Origin',origin)
@@ -150,8 +156,23 @@ test('milestone drafts stay private, evidence freezes with its version, and revi
   assert.equal(companyView.submissions[0].version,1);
   assert.equal(companyView.files[0].id,fileId);
   assert.ok(!JSON.stringify(companyView).includes('private-repo'));
+  assert.equal(companyView.submissions[0].has_repository,true);
+  await fixture.pool.query("UPDATE company_projects SET project_type='training' WHERE id=$1",[projectId]);
+  try {
+    const training = (await evaluator.agent.get('/api' + project() + '/delivery').expect(200)).body;
+    assert.equal(training.submissions[0].repository_url,draft.repositoryUrl);
+    assert.equal(training.versions[0].repository_url,draft.repositoryUrl);
+  } finally {
+    await fixture.pool.query("UPDATE company_projects SET project_type='paid' WHERE id=$1",[projectId]);
+  }
+  const scheduled = (await send(evaluator.agent,'post',review() + '/code-review',{ ...meetingDetails(), revision:0 }).expect(200)).body.review;
+  assert.deepEqual(scheduled.submission_ids,[firstVersion.id]);
+  assert.equal(scheduled.status,'requested');
 
   await send(evaluator.agent,'post',review() + '/feedback',{ milestoneId, version:1, feedback:'Please add setup documentation.', accept:false }).expect(200);
+  const revised = (await developer.agent.get('/api' + workspace()).expect(200)).body.codeReview;
+  assert.equal(revised.status,'superseded');
+  await send(developer.agent,'post',workspace() + '/code-review',{ action:'confirm',revision:scheduled.revision }).expect(409);
   await send(developer.agent,'put',phase(),{ ...draft, revision:2, summary:'Updated the setup documentation and demo.' }).expect(200);
   secondVersion = (await send(developer.agent,'post',phase(),{ revision:3 }).expect(200)).body.version;
   assert.equal(secondVersion.version,2);
@@ -164,6 +185,23 @@ test('final evaluations bind to the latest evidence and update only the assigned
   const scores = Object.fromEntries(rubric.criteria.map(criterion => [criterion.key,4]));
   const body = { rubricVersion:rubric.version, scores, feedback:'Requirements verified and delivered.', outcome:'completed', submissionIds:[secondVersion.id] };
   await send(evaluator.agent,'post',review() + '/evaluation',{ ...body, submissionIds:[firstVersion.id] }).expect(409);
+  await send(evaluator.agent,'post',review() + '/evaluation',body).expect(409);
+  const before = (await developer.agent.get('/api' + workspace()).expect(200)).body.codeReview;
+  await send(otherCompany.agent,'post',review() + '/code-review',{ ...meetingDetails(), revision:before.revision }).expect(404);
+  const requested = (await send(evaluator.agent,'post',review() + '/code-review',{ ...meetingDetails(), revision:before.revision }).expect(200)).body.review;
+  assert.deepEqual(requested.submission_ids,[secondVersion.id]);
+  await send(second.agent,'post',workspace() + '/code-review',{ action:'confirm',revision:requested.revision }).expect(404);
+  const reply = (await send(developer.agent,'post',workspace() + '/code-review',{ action:'reschedule',revision:requested.revision }).expect(200)).body.review;
+  assert.equal(reply.status,'reschedule-requested');
+  const newTime = (await send(evaluator.agent,'post',review() + '/code-review',{ ...meetingDetails(), revision:reply.revision }).expect(200)).body.review;
+  const confirmed = (await send(developer.agent,'post',workspace() + '/code-review',{ action:'confirm',revision:newTime.revision }).expect(200)).body.review;
+  assert.equal(confirmed.status,'confirmed');
+  await send(evaluator.agent,'post',review() + '/code-review',{ action:'complete',revision:confirmed.revision }).expect(409);
+  await fixture.pool.query("UPDATE project_code_reviews SET begins_at=NOW()-INTERVAL '1 minute' WHERE match_id=$1",[matchId]);
+  const completed = (await send(evaluator.agent,'post',review() + '/code-review',{ action:'complete',revision:confirmed.revision }).expect(200)).body.review;
+  assert.equal(completed.status,'completed');
+  const notices = (await developer.agent.get('/api/inbox').expect(200)).body.items;
+  assert.ok(notices.some(item => item.message.includes('Final code review requested')));
   const first = (await send(evaluator.agent,'post',review() + '/evaluation',body).expect(200)).body.evaluation;
   assert.equal(Number(first.score),80);
   assert.equal(first.on_time,true);
