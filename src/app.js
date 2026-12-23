@@ -21,6 +21,7 @@ import { createGitHubConnectionRouter } from './github-publishing.js';
 import { createFinanceRouter } from './finance.js';
 import { createDisputesRouter, createReleaseAdminRouter } from './release-admin.js';
 import { createContactRouter, createWorkflowInbox } from './workflow-notifications.js';
+import { databaseConnectionFailure } from "./db.js";
 
 export function createApp({ pool, config, logger = console, sendMail = createMailer(config), workflowAi, github = createGitHubApi(config) }) {
   const app = express();
@@ -98,8 +99,12 @@ export function createApp({ pool, config, logger = console, sendMail = createMai
     if (error.type === "entity.parse.failed") return res.status(400).json({ error: "Invalid JSON request." });
     if (error.type === "entity.too.large") return res.status(413).json({ error: "The submitted form is too large." });
     if ((error.status >= 400 && error.status < 500) || (error.status === 503 && error.expose === true)) return res.status(error.status).json({ error: error.message });
-    logger.error("API error:", error.code || error.name);
-    const databaseError = ["DATABASE_NOT_CONFIGURED", "ECONNREFUSED", "ENOTFOUND", "28P01", "3D000", "42P01", "57P01", "53300"].includes(error.code) || error.name === "AggregateError";
+    const connectionFailure = databaseConnectionFailure(error);
+    logger.error("API error:", connectionFailure || error.code || error.name);
+    if (connectionFailure) {
+      return res.set("Retry-After", "2").status(503).json({ error: "The service is temporarily unavailable. Please try again in a moment." });
+    }
+    const databaseError = ["DATABASE_NOT_CONFIGURED", "ENOTFOUND", "28P01", "3D000", "42P01"].includes(error.code) || error.name === "AggregateError";
     res.status(databaseError ? 503 : 500).json({ error: databaseError ? "The service is temporarily unavailable. Please check the database connection and schema setup." : "Something went wrong. Please try again." });
   });
   return app;

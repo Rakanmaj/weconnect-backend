@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { Router } from "express";
 import { rateLimit } from "express-rate-limit";
-import { transaction } from "./db.js";
+import { retryDatabaseConnection, transaction } from "./db.js";
 import { DUMMY_HASH, hashPassword, verifyPassword } from "./passwords.js";
 import { loginSchema, registrationSchema } from "./validation.js";
 import { COMPANY_COOKIE, resolveCompanyWorkspace } from './company-access.js';
@@ -80,6 +80,7 @@ export function createAuthRouter(pool, config) {
     standardHeaders: "draft-8",
     legacyHeaders: false,
     skipSuccessfulRequests: true,
+    requestWasSuccessful: (_req, res) => res.statusCode < 400 || res.statusCode >= 500,
     handler: (_req, res) => res.status(429).json({ error: "Too many attempts. Please try again in 15 minutes." }),
   });
 
@@ -127,7 +128,9 @@ export function createAuthRouter(pool, config) {
   router.post("/login", limiter, async (req, res) => {
     const data = parse(loginSchema, req.body, res);
     if (!data) return;
-    const { rows } = await pool.query("SELECT id, role, password_hash, account_status FROM public.users WHERE lower(email) = $1", [data.email]);
+    const { rows } = await retryDatabaseConnection(() =>
+      pool.query("SELECT id, role, password_hash, account_status FROM public.users WHERE lower(email) = $1", [data.email]),
+    );
     const account = rows[0];
     const valid = await verifyPassword(data.password, account?.password_hash || DUMMY_HASH);
     if (!account || !valid) return res.status(401).json({ error: "Email or password is incorrect." });
@@ -137,7 +140,7 @@ export function createAuthRouter(pool, config) {
       const session = await createSession(client, account.id, cookieToken(req), config);
       await client.query("UPDATE public.users SET last_login_at = NOW() WHERE id = $1", [account.id]);
       return { user: await userById(client, account.id), session };
-    });
+    }, { retryConnection: true });
     setSessionCookie(res, result.session, config);
     res.json({ user: result.user });
   });

@@ -113,6 +113,84 @@ test("backend permissions allow only the signed-in account's own portal", async 
   await request(app).get("/api/portals/admin").expect(401);
 });
 
+test("simultaneous sign-ins recover from transient PostgreSQL timeouts", async () => {
+  const accounts = [developer, company, admin];
+  const lookupAttempts = new Map(accounts.map(({ email }) => [email, 0]));
+  let checkouts = 0;
+  const pool = {
+    async query(sql, values) {
+      const [email] = values;
+      if (sql.includes("WHERE lower(email)") && lookupAttempts.get(email) === 0) {
+        lookupAttempts.set(email, 1);
+        throw new Error("Connection terminated due to connection timeout");
+      }
+      if (sql.includes("WHERE lower(email)")) lookupAttempts.set(email, lookupAttempts.get(email) + 1);
+      return fixture.pool.query(sql, values);
+    },
+    async connect() {
+      if (++checkouts === 1) throw new Error("timeout exceeded when trying to connect");
+      return fixture.pool.connect();
+    },
+  };
+  const testApp = createApp({ pool, config, logger });
+  const logins = await Promise.all(accounts.map(({ email, role }) =>
+    login(email, role, request(testApp)).expect(200),
+  ));
+  assert.deepEqual([...lookupAttempts.values()], [2, 2, 2]);
+  assert.equal(checkouts, 4);
+  for (const [index, account] of accounts.entries()) {
+    const me = await request(testApp).get("/api/auth/me").set("Cookie", cookie(logins[index])).expect(200);
+    assert.equal(me.body.user.id, account.id);
+    assert.equal(me.body.user.role, account.role);
+  }
+});
+
+test("a persistent PostgreSQL timeout returns 503 without a session or a failed-login charge", async () => {
+  let attempts = 0;
+  const errors = [];
+  const pool = {
+    ...fixture.pool,
+    async query(...args) {
+      if (++attempts <= 2) throw new Error("timeout exceeded when trying to connect");
+      return fixture.pool.query(...args);
+    },
+  };
+  const testApp = createApp({
+    pool, config: { ...config, authLimit: 1 }, logger: { error: (...args) => errors.push(args) },
+  });
+  const unavailable = await login(developer.email, developer.role, request(testApp)).expect(503);
+  assert.equal(unavailable.headers["retry-after"], "2");
+  assert.equal(unavailable.headers["set-cookie"], undefined);
+  assert.deepEqual(errors, [["API error:", "PG_POOL_WAIT_TIMEOUT"]]);
+  assert.equal(attempts, 2);
+  await login(developer.email, developer.role, request(testApp)).expect(200);
+});
+
+test("a connection failure during session commit is reported without replaying the write", async () => {
+  let checkouts = 0;
+  let inserts = 0;
+  const pool = {
+    ...fixture.pool,
+    async connect() {
+      checkouts++;
+      const client = await fixture.pool.connect();
+      return {
+        release: client.release,
+        async query(sql, values) {
+          if (sql.includes("INSERT INTO public.user_sessions")) inserts++;
+          if (sql === "COMMIT") throw new Error("Connection terminated unexpectedly");
+          return client.query(sql, values);
+        },
+      };
+    },
+  };
+  const testApp = createApp({ pool, config, logger });
+  const response = await login(admin.email, admin.role, request(testApp)).expect(503);
+  assert.equal(response.headers["set-cookie"], undefined);
+  assert.equal(checkouts, 1);
+  assert.equal(inserts, 1);
+});
+
 test("login rotates and invalidates the previous browser session", async () => {
   const first = await login(developer.email, "developer").expect(200);
   const second = await request(app).post("/api/auth/login").set("Origin", origin).set("Cookie", cookie(first)).send({ email: developer.email, password }).expect(200);
