@@ -15,6 +15,7 @@ const app = createApp({ pool, config, sendMail });
 let mailWorker;
 const serveFrontend = process.argv.includes("--serve");
 const port = Number(process.env.PORT || (serveFrontend ? 3000 : config.apiPort));
+const host = process.env.API_HOST || "127.0.0.1";
 
 if (serveFrontend) {
   const dist = fileURLToPath(new URL("../../frontend/dist", import.meta.url));
@@ -26,14 +27,17 @@ if (serveFrontend) {
   app.get("/{*path}", (_req, res) => res.sendFile(path.join(dist, "index.html")));
 }
 
-const server = app.listen(port, "127.0.0.1", () => {
-  console.log(`WeConnect ${serveFrontend ? "app" : "API"}: http://localhost:${port}`);
-  mailWorker = setInterval(() => {
-    sendPendingWorkflowMail(pool,sendMail).catch(error => {
-      if (error.code !== "42P01") console.error("Workflow mail:",error.code || error.name);
-    });
-  }, 15000);
-  mailWorker.unref();
+const server = app.listen(port, host, () => {
+  const address = host.includes(":") ? `[${host}]` : host;
+  console.log(`WeConnect ${serveFrontend ? "app" : "API"}: http://${address}:${port}`);
+  if (!config.production || (config.mailMode === "smtp" && config.smtpHost && config.mailFrom)) {
+    mailWorker = setInterval(() => {
+      sendPendingWorkflowMail(pool, sendMail).catch(error => {
+        if (error.code !== "42P01") console.error("Workflow mail:", error.code || error.name);
+      });
+    }, 15000);
+    mailWorker.unref();
+  }
   if (!config.databaseUrl) console.log("Set DATABASE_URL in backend/.env after creating PostgreSQL and running backend/database/weconnect_weeks_1_4.sql.");
 });
 server.on("error", error => {
