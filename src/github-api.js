@@ -8,7 +8,7 @@ const restrictedBranch = 'weconnect-deliveries';
 
 export function createGitHubApi(config, fetcher=fetch) {
   const cfg=config.githubApp;
-  const ready=Boolean(cfg?.id&&cfg.slug&&cfg.clientId&&cfg.clientSecret&&cfg.privateKeyFile&&config.appUrl);
+  const ready=Boolean(cfg?.id&&cfg.slug&&cfg.clientId&&cfg.clientSecret&&(cfg.privateKey||cfg.privateKeyFile)&&config.appUrl);
   const callbackUrl=ready?new URL('/api/github/callback',config.appUrl).href:null;
 
   async function request(url,{token,method='GET',body,signal,allowMissing=false,merge=false,collaboration=false}={}) {
@@ -56,7 +56,8 @@ export function createGitHubApi(config, fetcher=fetch) {
     const content=header+'.'+payload;
     let signature;
     try {
-      signature=sign('RSA-SHA256',Buffer.from(content),await readFile(cfg.privateKeyFile)).toString('base64url');
+      const privateKey = cfg.privateKey || await readFile(cfg.privateKeyFile);
+      signature=sign('RSA-SHA256',Buffer.from(content),privateKey).toString('base64url');
     } catch {
       fail(503,'The WeConnect GitHub App signing key is unavailable.');
     }

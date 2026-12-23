@@ -5,7 +5,7 @@ import express from "express";
 import { createApp } from "./app.js";
 import { getConfig } from "./config.js";
 import { createPool } from "./db.js";
-import { createMailer } from "./mail.js";
+import { canSendMail, createMailer } from "./mail.js";
 import { sendPendingWorkflowMail } from "./workflow-notifications.js";
 
 const config = getConfig();
@@ -30,7 +30,7 @@ if (serveFrontend) {
 const server = app.listen(port, host, () => {
   const address = host.includes(":") ? `[${host}]` : host;
   console.log(`WeConnect ${serveFrontend ? "app" : "API"}: http://${address}:${port}`);
-  if (!config.production || (config.mailMode === "smtp" && config.smtpHost && config.mailFrom)) {
+  if (canSendMail(config)) {
     mailWorker = setInterval(() => {
       sendPendingWorkflowMail(pool, sendMail).catch(error => {
         if (error.code !== "42P01") console.error("Workflow mail:", error.code || error.name);

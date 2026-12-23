@@ -25,6 +25,7 @@ import { createContactRouter, createWorkflowInbox } from './workflow-notificatio
 export function createApp({ pool, config, logger = console, sendMail = createMailer(config), workflowAi, github = createGitHubApi(config) }) {
   const app = express();
   app.disable("x-powered-by");
+  if (config.trustFrontendProxy) app.set('trust proxy', 'uniquelocal');
   app.use(helmet({ contentSecurityPolicy: { directives: { "upgrade-insecure-requests": config.production ? [] : null } }, strictTransportSecurity: config.production }));
   const accountJson = express.json({ limit: '24kb' });
   const growthJson = express.json({ limit: '256kb' });
