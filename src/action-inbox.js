@@ -3,7 +3,7 @@ import { authenticationRequired } from './auth.js';
 import { codeReviewAvailable } from './project-code-review.js';
 import { activePurchaseAlternative } from './project-purchase-options.js';
 import { payoutReceiptJoin } from './payout-receipts.js';
-
+//hi trying
 const action = (key, section, label, href=section, assignmentId=null, relatedPath=null) =>
   ({key,section,label,href,assignmentId,relatedPath});
 
